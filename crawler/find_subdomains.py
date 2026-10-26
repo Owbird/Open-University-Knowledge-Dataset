@@ -26,12 +26,10 @@ except ImportError as exc:
     ) from exc
 
 
-# How many hostnames to probe at once, and how long to wait per request.
 HTTP_CONCURRENCY = 100
 HTTP_TIMEOUT = 15
-HTTP_ATTEMPTS = 2  # retry a host once to ride out flaky DNS/network
+HTTP_ATTEMPTS = 2
 
-# Per-domain progress, written incrementally so the enumeration can resume.
 STATE_FILE = Path(__file__).resolve().parent / "subdomains_state.json"
 URLS_FILE = Path(__file__).resolve().parent / "full_urls.json"
 
@@ -48,7 +46,6 @@ def load_progress(path: Path = STATE_FILE) -> tuple[set[str], set[str]]:
 
 
 def save_progress(done: set[str], urls: set[str], path: Path = STATE_FILE) -> None:
-    """Atomically persist progress so a crash cannot truncate the state file."""
     state = {
         "done": sorted(done),
         "urls": sorted(urls),
@@ -60,14 +57,12 @@ def save_progress(done: set[str], urls: set[str], path: Path = STATE_FILE) -> No
 
 
 def save_urls(urls: set[str], path: Path = URLS_FILE) -> None:
-    """Rewrite the flat seed list consumed by crawl.py."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(sorted(urls), indent=2), encoding="utf-8")
     tmp.replace(path)
 
 
 def load_domains(path="seed.csv"):
-    """Read the website column from seed.csv and return the bare domains."""
     domains = set()
     with open(path, encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -88,7 +83,7 @@ def make_config(domain):
     return types.SimpleNamespace(
         domain=domain,
         concurrency=500,
-        no_bruteforce=True,  # passive only: skip DNS brute force
+        no_bruteforce=True,
         permutations=False,
         recursive=False,
         probe=False,
@@ -104,7 +99,6 @@ def make_config(domain):
 
 
 async def find_subdomains(domain):
-    """Run SubdomainX's passive enumeration phase for one domain."""
     tool = SubdomainX(make_config(domain))
     await tool._passive_phase()
     return set(tool.all_subdomains)
@@ -133,7 +127,6 @@ async def live_scheme(session, semaphore, host):
 
 
 async def check_hosts(candidates):
-    """Map each candidate hostname to the scheme it answers on (dead ones dropped)."""
     candidates = sorted(candidates)
     if not candidates:
         return {}
@@ -170,7 +163,6 @@ async def main():
             print(f"  passive scan failed ({type(e).__name__}: {e})")
             found = set()
 
-        # Main domain plus every syntactically valid subdomain returned.
         candidates = {domain}
         for n in found:
             n = n.strip().lower().lstrip("*.")
@@ -183,7 +175,6 @@ async def main():
 
         print(f"  {len(found)} discovered, {len(alive)} live, {len(urls)} urls so far\n")
 
-        # Persist after every domain: a re-run skips this one and keeps the URLs.
         done.add(domain)
         save_progress(done, urls)
         save_urls(urls)

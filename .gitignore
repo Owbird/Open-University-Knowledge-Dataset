@@ -3,3 +3,8 @@
 /crawler/subdomains_state.json
 /data
 __pycache__/
+/indexer/corpus.jsonl
+/indexer/corpus_errors.jsonl
+/indexer/corpus_summary.json
+/indexer/inventory.csv
+/indexer/venv
