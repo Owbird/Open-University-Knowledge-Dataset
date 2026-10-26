@@ -1,1 +1,5 @@
 /crawler/venv
+/crawler/full_urls.json
+/crawler/subdomains_state.json
+/data
+__pycache__/

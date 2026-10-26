@@ -1,9 +1,19 @@
-"""Find live subdomains for every university in seed.csv using SubdomainX. """
+"""Find live subdomains for every university in seed.csv using SubdomainX.
 
+The walk over seed.csv is resumable. Progress is written after every domain to
+``subdomains_state.json`` (domains finished, URLs found so far) and the flat
+``full_urls.json`` is rewritten in step, so an interrupt never loses a whole run
+and a re-run skips the domains already done. Delete the state file, or pass
+``--restart``, to enumerate every domain again.
+"""
+
+import argparse
 import asyncio
 import csv
 import json
 import types
+from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
@@ -20,6 +30,40 @@ except ImportError as exc:
 HTTP_CONCURRENCY = 100
 HTTP_TIMEOUT = 15
 HTTP_ATTEMPTS = 2  # retry a host once to ride out flaky DNS/network
+
+# Per-domain progress, written incrementally so the enumeration can resume.
+STATE_FILE = Path(__file__).resolve().parent / "subdomains_state.json"
+URLS_FILE = Path(__file__).resolve().parent / "full_urls.json"
+
+
+def load_progress(path: Path = STATE_FILE) -> tuple[set[str], set[str]]:
+    """Return (domains already enumerated, URLs found so far)."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set()
+    done = {d for d in state.get("done", []) if isinstance(d, str)}
+    urls = {u for u in state.get("urls", []) if isinstance(u, str)}
+    return done, urls
+
+
+def save_progress(done: set[str], urls: set[str], path: Path = STATE_FILE) -> None:
+    """Atomically persist progress so a crash cannot truncate the state file."""
+    state = {
+        "done": sorted(done),
+        "urls": sorted(urls),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def save_urls(urls: set[str], path: Path = URLS_FILE) -> None:
+    """Rewrite the flat seed list consumed by crawl.py."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sorted(urls), indent=2), encoding="utf-8")
+    tmp.replace(path)
 
 
 def load_domains(path="seed.csv"):
@@ -103,11 +147,21 @@ async def check_hosts(candidates):
 
 
 async def main():
-    domains = sorted(load_domains())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--restart", action="store_true",
+                        help="ignore saved progress and enumerate every domain again")
+    args = parser.parse_args()
 
-    urls = set()
+    domains = sorted(load_domains())
+    if args.restart:
+        done, urls = set(), set()
+    else:
+        done, urls = load_progress()
 
     for index, domain in enumerate(domains, start=1):
+        if domain in done:
+            print(f"checking {index}/{len(domains)}): {domain} (already done, skipping)")
+            continue
         print(f"checking {index}/{len(domains)}): {domain}")
 
         try:
@@ -129,9 +183,13 @@ async def main():
 
         print(f"  {len(found)} discovered, {len(alive)} live, {len(urls)} urls so far\n")
 
-    with open("full_urls.json", "w") as f:
-        json.dump(sorted(urls), f, indent=2)
+        # Persist after every domain: a re-run skips this one and keeps the URLs.
+        done.add(domain)
+        save_progress(done, urls)
+        save_urls(urls)
 
+    save_progress(done, urls)
+    save_urls(urls)
     print("done:", len(urls), "urls saved to full_urls.json")
 
 

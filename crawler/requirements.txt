@@ -1,6 +1,4 @@
-# SubdomainX drives crawler/find_subdomains.py (passive OSINT enumeration).
-# Its own dependencies (aiohttp, dnspython, requests, beautifulsoup4, rich, ...)
-# are pulled in automatically.
 subdomainx @ git+https://github.com/elementalsouls/SubdomainX.git
-# Used directly by find_subdomains.py for the HTTP(S) liveness check.
 aiohttp
+scrapling[fetchers]
+lxml
