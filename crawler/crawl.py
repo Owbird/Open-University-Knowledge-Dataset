@@ -1,4 +1,4 @@
-"""Crawl every URL in full_urls.json with Scrapling and save the raw HTML.
+"""Crawl every URL in full_urls.json with Lightpanda and a Chromium fallback.
 
 For each seed URL the crawl is confined to that exact hostname and its HTML is
 written to ``<output>/<hostname>/<page>.html``. Links that point anywhere else
@@ -14,7 +14,7 @@ every page.
 
 Run it from anywhere:
 
-    venv/bin/python crawl.py                  # crawl every seed (resumes; 1,000 pages per host)
+    venv/bin/python crawl.py                  # crawl every seed
     venv/bin/python crawl.py --sites 5        # only the first 5 seeds (quick test)
     venv/bin/python crawl.py --restart        # ignore state and pages, crawl afresh
 """
@@ -34,15 +34,18 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import lxml.html
 from scrapling.fetchers import AsyncStealthySession
 
+from browser_backends import FetchedPage, LightpandaSession
+
 HERE = Path(__file__).resolve().parent
 
-HOST_PAGE_CEILING = 3_000
-HOST_WORKERS = 5
+HOST_PAGE_CEILING = 4_000
+HOST_WORKERS = 10
 QUERY_VARIANTS_PER_PATH = 20
 STATE_SAVE_INTERVAL = 25
 REQUEST_DELAY = 1.0
 FETCH_ATTEMPTS = 3
 FETCH_DEADLINE = 90
+MIN_HTML_WORDS = 40
 FETCH_TIMEOUT = 30_000     # per-page timeout in milliseconds
 SKIP_EXTENSIONS = (
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp",
@@ -177,6 +180,24 @@ class FetchFailed(RuntimeError):
     pass
 
 
+def html_word_count(page: FetchedPage) -> int:
+    if "html" not in page.headers.get("content-type", "").lower():
+        return 0
+    try:
+        tree = lxml.html.fromstring(page.body)
+        for node in tree.xpath('//head|//script|//style|//noscript|//template|//svg'):
+            node.drop_tree()
+        return len(tree.text_content().split())
+    except (ValueError, lxml.etree.ParserError):
+        return 0
+
+
+def sparse_html(page: FetchedPage) -> bool:
+    return (200 <= page.status < 400
+            and "html" in page.headers.get("content-type", "").lower()
+            and html_word_count(page) < MIN_HTML_WORDS)
+
+
 class RecoveringSession:
     def __init__(self):
         self.session = None
@@ -189,29 +210,62 @@ class RecoveringSession:
             except Exception as exc:
                 print(f"    browser cleanup failed: {exc}")
 
-    async def fetch(self, url):
+    async def chromium_fetch(self, url: str) -> FetchedPage:
+        session = AsyncStealthySession(
+            headless=True, timeout=FETCH_TIMEOUT, network_idle=False,
+            disable_resources=True, solve_cloudflare=False, retries=1,
+        )
+        try:
+            await asyncio.wait_for(session.__aenter__(), FETCH_DEADLINE)
+            page = await asyncio.wait_for(session.fetch(url), FETCH_DEADLINE)
+            if page.status in (403, 408, 425, 429) or page.status >= 500:
+                raise FetchFailed(f"Chromium HTTP {page.status}")
+            result = FetchedPage(page.status, dict(page.headers), page.body, page.url, 'chromium')
+            if sparse_html(result) and html_word_count(result) == 0:
+                raise FetchFailed("Chromium returned empty HTML")
+            return result
+        finally:
+            try:
+                await asyncio.wait_for(session.close(), timeout=15)
+            except Exception as exc:
+                print(f"    Chromium cleanup failed: {exc}")
+
+    async def fetch(self, url: str) -> FetchedPage:
         for attempt in range(1, FETCH_ATTEMPTS + 1):
+            primary = None
             try:
                 if self.session is None:
-                    self.session = AsyncStealthySession(
-                        headless=True, timeout=FETCH_TIMEOUT,
-                        network_idle=False, disable_resources=True,
-                        solve_cloudflare=False,
-                    )
-                    await asyncio.wait_for(self.session.__aenter__(), FETCH_DEADLINE)
-                page = await asyncio.wait_for(self.session.fetch(url), FETCH_DEADLINE)
-                if page.status in (403, 408, 425, 429) or page.status >= 500:
-                    raise FetchFailed(f"HTTP {page.status}")
-                return page
+                    self.session = LightpandaSession(FETCH_TIMEOUT)
+                primary = await asyncio.wait_for(self.session.fetch(url), FETCH_DEADLINE)
+                if primary.status >= 400:
+                    raise FetchFailed(f"Lightpanda HTTP {primary.status}")
+                if not sparse_html(primary):
+                    return primary
+                print(f"    Chromium fallback: {url} (Lightpanda returned {html_word_count(primary)} words)")
             except Exception as exc:
-                print(f"    retry {attempt}/{FETCH_ATTEMPTS}: {url} ({type(exc).__name__}: {exc})")
+                primary = None
+                print(f"    Chromium fallback: {url} ({type(exc).__name__}: {exc})")
                 await self.close()
+            try:
+                fallback = await self.chromium_fetch(url)
+                if primary is not None and (
+                    fallback.status >= 400 or html_word_count(fallback) < html_word_count(primary)
+                ):
+                    if html_word_count(primary) > 0:
+                        return primary
+                return fallback
+            except Exception as exc:
+                if primary is not None and html_word_count(primary) > 0:
+                    print(f"    keeping nonempty Lightpanda response; Chromium failed: {exc}")
+                    return primary
+                await self.close()
+                print(f"    retry {attempt}/{FETCH_ATTEMPTS}: {url} ({type(exc).__name__}: {exc})")
                 if attempt == FETCH_ATTEMPTS:
-                    raise FetchFailed(f"Failed after {attempt} attempts: {url}") from exc
+                    raise FetchFailed(f"Both browsers failed after {attempt} attempts: {url}") from exc
                 await asyncio.sleep(2 ** attempt)
 
 
-async def save_page(session: AsyncStealthySession, url: str, out_dir: Path,
+async def save_page(session: RecoveringSession, url: str, out_dir: Path,
                     used_names: dict[str, str],
                     restart: bool = False) -> tuple[list[str] | None, bool]:
     """Fetch one URL and save its HTML.
@@ -244,11 +298,11 @@ async def save_page(session: AsyncStealthySession, url: str, out_dir: Path,
 
     path.write_bytes(page.body)
     links = extract_links(page.body, url)
-    print(f"    saved {path.name} ({page.status}) -> {len(links)} links")
+    print(f"    saved {path.name} ({page.status}, {page.backend}) -> {len(links)} links")
     return links, False
 
 
-async def crawl_host(session: AsyncStealthySession, seed: str, root: Path,
+async def crawl_host(session: RecoveringSession, seed: str, root: Path,
                      restart: bool = False, recover_failed: bool = False) -> tuple[int, bool]:
     """Breadth-first crawl of one hostname.
 
@@ -408,7 +462,8 @@ async def main() -> None:
     root.mkdir(parents=True, exist_ok=True)
 
     mode = "restart" if args.restart else "resume"
-    print(f"crawling {len(seeds)} seed(s) into {root} ({mode} mode)")
+    print(f"crawling {len(seeds)} seed(s) into {root} "
+          f"({mode} mode; {HOST_WORKERS} workers; Lightpanda with Chromium fallback)")
 
     pending = asyncio.Queue()
     scheduled_hosts = set()
