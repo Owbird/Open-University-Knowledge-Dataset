@@ -14,9 +14,8 @@ every page.
 
 Run it from anywhere:
 
-    venv/bin/python crawl.py                  # crawl every seed (resumes)
+    venv/bin/python crawl.py                  # crawl every seed (resumes; 1,000 pages per host)
     venv/bin/python crawl.py --sites 5        # only the first 5 seeds (quick test)
-    venv/bin/python crawl.py --limit 20       # stop after 20 pages per host
     venv/bin/python crawl.py --restart        # ignore state and pages, crawl afresh
 """
 
@@ -27,6 +26,7 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -36,8 +36,13 @@ from scrapling.fetchers import AsyncStealthySession
 
 HERE = Path(__file__).resolve().parent
 
-MAX_PAGES_PER_HOST = 100
+HOST_PAGE_CEILING = 3_000
+HOST_WORKERS = 5
+QUERY_VARIANTS_PER_PATH = 20
+STATE_SAVE_INTERVAL = 25
 REQUEST_DELAY = 1.0
+FETCH_ATTEMPTS = 3
+FETCH_DEADLINE = 90
 FETCH_TIMEOUT = 30_000     # per-page timeout in milliseconds
 SKIP_EXTENSIONS = (
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp",
@@ -46,6 +51,11 @@ SKIP_EXTENSIONS = (
     ".zip", ".rar", ".7z", ".gz", ".tar", ".tgz", ".bz2",
     ".mp3", ".mp4", ".avi", ".mov", ".mkv", ".webm", ".wav",
     ".woff", ".woff2", ".ttf", ".eot", ".otf",
+)
+
+SKIP_PATTERNS = re.compile(
+    r"([?&](replytocom|share|print|calendar|date|month|year)=|/citationstylelanguage/|/wp-json/|/feed/?$)",
+    re.I,
 )
 
 STATE_NAME = ".crawl_state.json"
@@ -75,6 +85,8 @@ def should_follow(url: str, host: str, base: str) -> bool:
     if parts.scheme not in ("http", "https"):
         return False
     if (parts.hostname or "").lower() != host:
+        return False
+    if SKIP_PATTERNS.search(parts.path + ("?" + parts.query if parts.query else "")):
         return False
     if parts.path.lower().endswith(SKIP_EXTENSIONS):
         return False
@@ -161,13 +173,51 @@ def has_pages(out_dir: Path) -> bool:
     return any(out_dir.glob("*.html"))
 
 
+class FetchFailed(RuntimeError):
+    pass
+
+
+class RecoveringSession:
+    def __init__(self):
+        self.session = None
+
+    async def close(self):
+        session, self.session = self.session, None
+        if session is not None:
+            try:
+                await asyncio.wait_for(session.close(), timeout=15)
+            except Exception as exc:
+                print(f"    browser cleanup failed: {exc}")
+
+    async def fetch(self, url):
+        for attempt in range(1, FETCH_ATTEMPTS + 1):
+            try:
+                if self.session is None:
+                    self.session = AsyncStealthySession(
+                        headless=True, timeout=FETCH_TIMEOUT,
+                        network_idle=False, disable_resources=True,
+                        solve_cloudflare=False,
+                    )
+                    await asyncio.wait_for(self.session.__aenter__(), FETCH_DEADLINE)
+                page = await asyncio.wait_for(self.session.fetch(url), FETCH_DEADLINE)
+                if page.status in (403, 408, 425, 429) or page.status >= 500:
+                    raise FetchFailed(f"HTTP {page.status}")
+                return page
+            except Exception as exc:
+                print(f"    retry {attempt}/{FETCH_ATTEMPTS}: {url} ({type(exc).__name__}: {exc})")
+                await self.close()
+                if attempt == FETCH_ATTEMPTS:
+                    raise FetchFailed(f"Failed after {attempt} attempts: {url}") from exc
+                await asyncio.sleep(2 ** attempt)
+
+
 async def save_page(session: AsyncStealthySession, url: str, out_dir: Path,
                     used_names: dict[str, str],
-                    restart: bool = False) -> list[str] | None:
+                    restart: bool = False) -> tuple[list[str] | None, bool]:
     """Fetch one URL and save its HTML.
 
-    Returns the in-scope links it contains, or ``None`` when the page could not
-    be fetched or is not HTML (so the caller knows nothing was saved). A page
+    Returns ``(links or None, reused)``. Failed and HTTP error responses are
+    not saved. A page
     already on disk is re-read instead of re-fetched, unless ``restart`` forces
     a fresh copy.
     """
@@ -176,30 +226,34 @@ async def save_page(session: AsyncStealthySession, url: str, out_dir: Path,
     if not restart and path.exists():
         links = extract_links(path.read_bytes(), url)
         print(f"    reuse {path.name} -> {len(links)} links")
-        return links
+        return links, True
 
     try:
         page = await session.fetch(url)
-    except Exception as exc:
-        print(f"    ! {url} ({type(exc).__name__}: {exc})")
-        return None
+    except Exception:
+        if used_names.get(path.name) == url:
+            used_names.pop(path.name)
+        raise
 
     content_type = str(page.headers.get("content-type", "")).lower()
-    if "html" not in content_type:
-        return None
+    if "html" not in content_type or page.status >= 400:
+        print(f"    skip {url} ({page.status})")
+        if used_names.get(path.name) == url:
+            used_names.pop(path.name)
+        return None, False
 
     path.write_bytes(page.body)
     links = extract_links(page.body, url)
     print(f"    saved {path.name} ({page.status}) -> {len(links)} links")
-    return links
+    return links, False
 
 
 async def crawl_host(session: AsyncStealthySession, seed: str, root: Path,
-                     max_pages: int, restart: bool = False) -> tuple[int, bool]:
+                     restart: bool = False, recover_failed: bool = False) -> tuple[int, bool]:
     """Breadth-first crawl of one hostname.
 
-    Returns ``(pages accounted for, was skipped)``. Progress is written after
-    every page, so an interrupt loses at most the page in flight. Existing
+    Returns ``(pages accounted for, was skipped)``. Progress is written every
+    25 processed URLs and on exit, including interruption. Existing
     pages without a state file are reused while rebuilding progress from the
     seed.
     """
@@ -212,6 +266,20 @@ async def crawl_host(session: AsyncStealthySession, seed: str, root: Path,
     out_dir.mkdir(parents=True, exist_ok=True)
 
     state = None if restart else load_state(out_dir)
+    if state is not None and recover_failed:
+        names = dict(state.get("used_names", {}))
+        missing = [
+            url for url in state.get("seen", [])
+            if url not in state.get("failed", {})
+            and should_follow(url, host, seed)
+            and not page_file(url, out_dir, names).is_file()
+        ]
+        if missing:
+            missing_set = set(missing)
+            state["seen"] = [url for url in state.get("seen", []) if url not in missing_set]
+            state["queue"] = list(dict.fromkeys(missing + state.get("queue", [])))
+            state["done"] = False
+            print(f"  {host}: recovered {len(missing)} unsaved URLs for retry")
     if state is not None and state.get("done"):
         print(f"  {host}: already done, skipping")
         return int(state.get("saved", 0)), True
@@ -219,69 +287,101 @@ async def crawl_host(session: AsyncStealthySession, seed: str, root: Path,
         print(f"  {host}: pages present but no state, rebuilding progress "
               f"from saved HTML")
 
+    failed = dict(state.get("failed", {})) if state is not None else {}
+
     if state is None:
-        queue = [normalize(seed)]
+        queue = deque([normalize(seed)])
         seen: set[str] = set()
         used_names: dict[str, str] = {}
         saved = 0
     else:
-        queue = [u for u in state.get("queue", []) if isinstance(u, str)]
+        queue = deque(dict.fromkeys(
+            u for u in state.get("queue", [])
+            if isinstance(u, str) and should_follow(u, host, seed)
+        ))
         seen = {u for u in state.get("seen", []) if isinstance(u, str)}
         used_names = {k: v for k, v in state.get("used_names", {}).items()}
         saved = int(state.get("saved", 0))
         print(f"  {host}: resuming ({len(queue)} queued, {saved} saved)")
 
-    # Persist the initial frontier before the first network request, too.
-    # An interruption on a new/recovered host can then always resume.
-    save_state(out_dir, {
-        "host": host,
-        "seed": seed,
-        "done": False,
-        "queue": queue,
-        "seen": sorted(seen),
-        "used_names": used_names,
-        "saved": saved,
-    })
+    variants = Counter(urlsplit(url).path for url in seen | set(failed) if urlsplit(url).query)
+    pending = queue
+    queue = deque()
+    queued: set[str] = set()
 
-    while queue and saved < max_pages:
-        url = queue.pop(0)
-        if url in seen:
-            continue
-        seen.add(url)
+    def enqueue(url: str) -> None:
+        if url in seen or url in queued or url in failed:
+            return
+        parts = urlsplit(url)
+        if parts.query:
+            if variants[parts.path] >= QUERY_VARIANTS_PER_PATH:
+                return
+            variants[parts.path] += 1
+        queue.append(url)
+        queued.add(url)
 
-        links = await save_page(session, url, out_dir, used_names,
-                                restart=restart)
-        if links is not None:
-            saved += 1
-            for link in links:
-                if link not in seen:
-                    queue.append(link)
+    for url in pending:
+        if url not in seen and url not in queued and url not in failed:
+            queue.append(url)
+            queued.add(url)
+            parts = urlsplit(url)
+            if parts.query:
+                variants[parts.path] += 1
 
+    def checkpoint(done: bool = False) -> None:
         save_state(out_dir, {
             "host": host,
             "seed": seed,
-            "done": False,
-            "queue": queue,
-            "seen": sorted(seen),
+            "done": done,
+            "queue": list(queue),
+            "seen": list(seen),
+            "failed": failed,
             "used_names": used_names,
             "saved": saved,
         })
-        await asyncio.sleep(REQUEST_DELAY)
 
-    # "done" means the frontier ran out, not that the page cap was reached:
-    # a host stopped at the cap keeps its queue and can be deepened later.
-    finished = not queue
-    save_state(out_dir, {
-        "host": host,
-        "seed": seed,
-        "done": finished,
-        "queue": queue,
-        "seen": sorted(seen),
-        "used_names": used_names,
-        "saved": saved,
-    })
-    tag = "complete" if finished else f"capped at {max_pages} pages"
-    print(f"  {host}: {saved} page(s), {tag} -> {out_dir}")
+    checkpoint()
+    pages_since_save = 0
+    finished = False
+    try:
+        while queue and saved < HOST_PAGE_CEILING:
+            url = queue.popleft()
+            queued.remove(url)
+            try:
+                links, reused = await save_page(session, url, out_dir, used_names,
+                                        restart=restart)
+            except FetchFailed as exc:
+                failed[url] = {
+                    "error": str(exc),
+                    "cause": str(exc.__cause__) if exc.__cause__ else str(exc),
+                    "attempts": FETCH_ATTEMPTS,
+                    "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                links, reused = None, False
+                print(f"  {host}: failed; URL excluded from future resumes ({exc})")
+            except BaseException:
+                queue.appendleft(url)
+                queued.add(url)
+                raise
+            if url not in failed:
+                seen.add(url)
+            if links is not None:
+                saved += 1
+                for link in links:
+                    enqueue(link)
+
+            pages_since_save += 1
+            if pages_since_save >= STATE_SAVE_INTERVAL:
+                checkpoint()
+                pages_since_save = 0
+            if not reused:
+                await asyncio.sleep(REQUEST_DELAY)
+        finished = not queue
+    finally:
+        checkpoint(done=finished)
+
+    tag = "complete" if finished else f"safety ceiling reached ({HOST_PAGE_CEILING:,} pages)"
+    print(f"  {host}: {saved} page(s), {len(failed)} failed, {tag} -> {out_dir}")
     return saved, False
 
 
@@ -291,13 +391,14 @@ async def main() -> None:
                         help="JSON file with the seed URLs")
     parser.add_argument("--output", default=str(HERE.parent / "data"),
                         help="root output folder (default: <repo>/data)")
-    parser.add_argument("--limit", type=int, default=MAX_PAGES_PER_HOST,
-                        help=f"max pages per host (default {MAX_PAGES_PER_HOST})")
     parser.add_argument("--sites", type=int, default=0,
                         help="only crawl the first N seeds (0 = all)")
     parser.add_argument("--restart", action="store_true",
                         help="ignore saved state and existing pages, re-crawling "
                              "every host from its seed and fetching fresh copies")
+    parser.add_argument("--recover-failed", action="store_true",
+                        help="retry previously seen URLs without a saved file; legacy "
+                             "state cannot distinguish timeouts from intentional skips")
     args = parser.parse_args()
 
     seeds = json.loads(Path(args.urls).read_text())
@@ -309,26 +410,43 @@ async def main() -> None:
     mode = "restart" if args.restart else "resume"
     print(f"crawling {len(seeds)} seed(s) into {root} ({mode} mode)")
 
-    total = 0
-    skipped = 0
-    async with AsyncStealthySession(
-        headless=True,
-        timeout=FETCH_TIMEOUT,
-        network_idle=True,
-        disable_resources=True,
-        solve_cloudflare=False,
-    ) as session:
-        for index, seed in enumerate(seeds, start=1):
+    pending = asyncio.Queue()
+    scheduled_hosts = set()
+    for index, seed in enumerate(seeds, start=1):
+        host = host_of(seed)
+        if host not in scheduled_hosts:
+            scheduled_hosts.add(host)
+            pending.put_nowait((index, seed))
+
+    async def worker() -> tuple[int, int]:
+        total = skipped = 0
+        while not pending.empty():
+            index, seed = pending.get_nowait()
             print(f"[{index}/{len(seeds)}] {seed}")
+            session = RecoveringSession()
             try:
                 count, was_skipped = await crawl_host(
-                    session, seed, root, args.limit, restart=args.restart,
+                    session, seed, root, restart=args.restart,
+                    recover_failed=args.recover_failed,
                 )
-            except Exception as exc:  # one bad host shouldn't stop the run
+            except Exception as exc:
                 print(f"  failed ({type(exc).__name__}: {exc})")
                 continue
+            finally:
+                await session.close()
             total += count
             skipped += was_skipped
+        return total, skipped
+
+    tasks = [asyncio.create_task(worker()) for _ in range(min(HOST_WORKERS, pending.qsize()))]
+    try:
+        results = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    total = sum(count for count, _ in results)
+    skipped = sum(count for _, count in results)
 
     print(f"done: {total} page(s) accounted for under {root}; "
           f"{skipped} host(s) skipped as already complete")
