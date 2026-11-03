@@ -9,3 +9,6 @@ __pycache__/
 /indexer/inventory.csv
 /indexer/venv
 /indexer/corpus_audit.jsonl
+/merge-backups/20261031T115200089298Z
+/purge-reports
+/venv
