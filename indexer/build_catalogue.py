@@ -31,6 +31,8 @@ INSTITUTIONS = {
     'atu.edu.gh': 'Accra Technical University',
     'bolgatu.edu.gh': 'Bolgatanga Technical University',
     'cctu.edu.gh': 'Cape Coast Technical University',
+    'dhltu.edu.gh': 'Dr. Hilla Limann Technical University',
+    'tatu.edu.gh': 'Tamale Technical University',
     'central.edu.gh': 'Central University',
     'cktutas.edu.gh': 'C. K. Tedam University of Technology and Applied Sciences',
     'cug.edu.gh': 'Catholic University of Ghana',
@@ -97,6 +99,17 @@ def main():
     for supplied in (args.url_map, args.institutions):
         if supplied:
             excluded.add(supplied.resolve())
+    def eligible_file(path):
+        return (path.name not in {'.crawl_state.json', '.crawl_state.json.tmp', '.crawl.lock'}
+                and not path.name.endswith(('.download.tmp', '.merge.tmp'))
+                and not path.is_symlink() and path.resolve() not in excluded
+                and path.is_file())
+
+    total_files = 0
+    for current, folders, filenames in os.walk(root, followlinks=False):
+        folders[:] = [d for d in folders if not (Path(current) / d).is_symlink()]
+        total_files += sum(eligible_file(Path(current) / name) for name in filenames)
+
     seen, unknown = {}, Counter()
     counts = Counter()
     with output.open('w', encoding='utf-8', newline='') as stream:
@@ -121,10 +134,8 @@ def main():
                     counts['state_errors'] += 1
                     print(f'Cannot read URL mapping {state_file}: {error}', file=sys.stderr)
             for filename in sorted(filenames):
-                if filename in {'.crawl_state.json', '.crawl_state.json.tmp'}:
-                    continue
                 path = Path(current) / filename
-                if path.is_symlink() or path.resolve() in excluded or not path.is_file():
+                if not eligible_file(path):
                     continue
                 relative = path.relative_to(root)
                 domain = relative.parts[0].lower() if len(relative.parts) > 1 else ''
@@ -160,7 +171,7 @@ def main():
                 counts['urls_resolved'] += bool(url)
                 writer.writerow(record)
                 if counts['files'] % 1000 == 0:
-                    print(f"Scanned {counts['files']:,} files", file=sys.stderr)
+                    print(f"Scanned {counts['files']:,}/{total_files:,} files", file=sys.stderr)
     print(f"Saved {counts['files']:,} rows to {output}")
     print(f"Exact duplicates: {counts['duplicates']:,}; URLs resolved: {counts['urls_resolved']:,}")
     print(f"Read errors: {counts['file_errors']:,}; directory errors: {counts['walk_errors']:,}; state errors: {counts['state_errors']:,}")
