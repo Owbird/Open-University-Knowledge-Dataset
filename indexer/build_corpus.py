@@ -8,6 +8,8 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from datetime import datetime
+
 
 
 def normalize(text):
@@ -72,7 +74,6 @@ def analyze_page(raw):
                 cells.append({
                     'row': row_index, 'type': cell.name,
                     'text': normalize(cell.get_text(' ', strip=True)),
-                    # Preserve HTML values, including rowspan="0" and explicit IDREFs.
                     'attributes': {key: cell[key] for key in
                                    ('id', 'rowspan', 'colspan', 'scope', 'headers', 'abbr') if key in cell.attrs},
                 })
@@ -218,8 +219,13 @@ def main():
             reader = csv.DictReader(source)
             if 'local_path' not in (reader.fieldnames or []):
                 parser.error('Inventory requires a local_path column')
+            total_rows = sum(1 for _ in reader)
+            source.seek(0)
+            reader = csv.DictReader(source)
             for row_number, row in enumerate(reader, 2):
                 counts['inventory_rows'] += 1
+                if counts['inventory_rows'] % 50 == 0:
+                    print(f"[{datetime.now()}] Processed {counts['inventory_rows']:,}/{total_rows:,} inventory rows", file=sys.stderr)
                 local = row.get('local_path') or ''
                 suffix = Path(local).suffix.lower()
                 if suffix not in {'.html', '.htm', '.xhtml'}:
@@ -291,8 +297,6 @@ def main():
                     counts['errors'] += 1
                     error_log.write(json.dumps({'inventory_row': row_number,
                         'local_path': local, 'error': f'{type(error).__name__}: {error}'}, ensure_ascii=False) + '\n')
-                if counts['inventory_rows'] % 1000 == 0:
-                    print(f"Processed {counts['inventory_rows']:,} inventory rows", file=sys.stderr)
             for record in seen.values():
                 target.write(json.dumps(record, ensure_ascii=False) + '\n')
         report = {'counts': dict(counts), 'documents_by_institution': dict(sorted(institutions.items())),
@@ -314,4 +318,3 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
-
