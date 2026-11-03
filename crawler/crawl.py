@@ -1,52 +1,37 @@
-"""Crawl every URL in full_urls.json with Lightpanda and a Chromium fallback.
-
-For each seed URL the crawl is confined to that exact hostname and its HTML is
-written to ``<output>/<hostname>/<page>.html``. Links that point anywhere else
-are ignored, so one seed can never wander onto another host.
-
-The crawl is resumable. Each hostname keeps a small ``.crawl_state.json``
-beside its pages holding the pending queue, the URLs already handled and the
-filename assignments. An interrupted run picks up where it stopped, a host that
-finished is skipped on the next run, and a page already on disk is re-parsed
-instead of re-fetched. A host whose folder already holds pages but has no state
-file rebuilds progress from its seed, reusing saved HTML to rediscover links. Only ``--restart`` ignores all of this and fetches fresh copies of
-every page.
-
-Run it from anywhere:
-
-    venv/bin/python crawl.py                  # crawl every seed
-    venv/bin/python crawl.py --sites 5        # only the first 5 seeds (quick test)
-    venv/bin/python crawl.py --restart        # ignore state and pages, crawl afresh
-"""
+"""Crawl saved seed URLs with Lightpanda."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import hashlib
+import fcntl
 import json
 import re
+import signal
+import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import lxml.html
-from scrapling.fetchers import AsyncStealthySession
 
 from browser_backends import FetchedPage, LightpandaSession
+from url_identity import canonical_host, crawl_trap_reason, url_key
 
 HERE = Path(__file__).resolve().parent
 
-HOST_PAGE_CEILING = 4_000
-HOST_WORKERS = 10
+HOST_WORKERS = 100
+HOST_FAILURE_LIMIT = 3
+HOST_COOLDOWN_SECONDS = 30 * 60
 QUERY_VARIANTS_PER_PATH = 20
 STATE_SAVE_INTERVAL = 25
 REQUEST_DELAY = 1.0
 FETCH_ATTEMPTS = 3
 FETCH_DEADLINE = 90
-MIN_HTML_WORDS = 40
-FETCH_TIMEOUT = 30_000     # per-page timeout in milliseconds
+FETCH_TIMEOUT = 30_000
 SKIP_EXTENSIONS = (
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp",
     ".css", ".js", ".mjs", ".json", ".xml", ".rss", ".atom",
@@ -57,11 +42,24 @@ SKIP_EXTENSIONS = (
 )
 
 SKIP_PATTERNS = re.compile(
-    r"([?&](replytocom|share|print|calendar|date|month|year)=|/citationstylelanguage/|/wp-json/|/feed/?$)",
+    r"([?&](replytocom|share|print|calendar|date|month|year)=|/citationstylelanguage/|/wp-json/|/feed(?:/|$))",
     re.I,
 )
 
 STATE_NAME = ".crawl_state.json"
+
+
+@contextmanager
+def crawl_lock(root):
+    with (root / '.crawl.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Another crawler holds the data lock.')
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def host_of(url: str) -> str:
@@ -69,11 +67,6 @@ def host_of(url: str) -> str:
 
 
 def normalize(url: str) -> str:
-    """Make a URL canonical: add a root path and drop the fragment.
-
-    Keeps ``https://host`` and ``https://host/`` (and ``/a#x`` vs ``/a#y``)
-    from being crawled as if they were different pages.
-    """
     parts = urlsplit(url)
     path = parts.path or "/"
     return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
@@ -87,7 +80,9 @@ def should_follow(url: str, host: str, base: str) -> bool:
     parts = urlsplit(absolute)
     if parts.scheme not in ("http", "https"):
         return False
-    if (parts.hostname or "").lower() != host:
+    if canonical_host(parts.hostname or "") != canonical_host(host):
+        return False
+    if crawl_trap_reason(absolute):
         return False
     if SKIP_PATTERNS.search(parts.path + ("?" + parts.query if parts.query else "")):
         return False
@@ -107,7 +102,7 @@ def filename_for(url: str) -> str:
     if not name.endswith(".html"):
         name += ".html"
 
-    # Query strings get a short hash so ?page=2 doesn't overwrite ?page=1.
+
     if parts.query:
         digest = hashlib.sha1(parts.query.encode()).hexdigest()[:8]
         stem, dot, ext = name.rpartition(".")
@@ -120,25 +115,17 @@ def filename_for(url: str) -> str:
 
 
 def page_file(url: str, out_dir: Path, used_names: dict[str, str]) -> Path:
-    """Destination path for a URL, recording the name so it stays stable.
-
-    Collisions and very long names get a hash, exactly as before; keeping the
-    mapping in the saved state is what lets a resumed run write to the same
-    filenames.
-    """
     name = filename_for(url)
-    if name in used_names and used_names[name] != url:
-        name = f"{name[:-5]}_{hashlib.sha1(url.encode()).hexdigest()[:8]}.html"
-    used_names[name] = url
+    if name in used_names and url_key(used_names[name]) != url_key(url):
+        for existing_name, existing_url in used_names.items():
+            if url_key(existing_url) == url_key(url):
+                return out_dir / existing_name
+        name = f"{name[:-5]}_{hashlib.sha1(url_key(url).encode()).hexdigest()[:8]}.html"
+    used_names.setdefault(name, url)
     return out_dir / name
 
 
 def extract_links(body: bytes, url: str) -> list[str]:
-    """In-scope links in an HTML document, parsed locally (no network).
-
-    Used for both freshly fetched pages and pages re-read from disk, so a
-    resumed run routes the crawl the same way a fresh one would.
-    """
     host = host_of(url)
     try:
         tree = lxml.html.fromstring(body)
@@ -180,24 +167,6 @@ class FetchFailed(RuntimeError):
     pass
 
 
-def html_word_count(page: FetchedPage) -> int:
-    if "html" not in page.headers.get("content-type", "").lower():
-        return 0
-    try:
-        tree = lxml.html.fromstring(page.body)
-        for node in tree.xpath('//head|//script|//style|//noscript|//template|//svg'):
-            node.drop_tree()
-        return len(tree.text_content().split())
-    except (ValueError, lxml.etree.ParserError):
-        return 0
-
-
-def sparse_html(page: FetchedPage) -> bool:
-    return (200 <= page.status < 400
-            and "html" in page.headers.get("content-type", "").lower()
-            and html_word_count(page) < MIN_HTML_WORDS)
-
-
 class RecoveringSession:
     def __init__(self):
         self.session = None
@@ -206,75 +175,35 @@ class RecoveringSession:
         session, self.session = self.session, None
         if session is not None:
             try:
-                await asyncio.wait_for(session.close(), timeout=15)
+                await session.close()
             except Exception as exc:
                 print(f"    browser cleanup failed: {exc}")
 
-    async def chromium_fetch(self, url: str) -> FetchedPage:
-        session = AsyncStealthySession(
-            headless=True, timeout=FETCH_TIMEOUT, network_idle=False,
-            disable_resources=True, solve_cloudflare=False, retries=1,
-        )
-        try:
-            await asyncio.wait_for(session.__aenter__(), FETCH_DEADLINE)
-            page = await asyncio.wait_for(session.fetch(url), FETCH_DEADLINE)
-            if page.status in (403, 408, 425, 429) or page.status >= 500:
-                raise FetchFailed(f"Chromium HTTP {page.status}")
-            result = FetchedPage(page.status, dict(page.headers), page.body, page.url, 'chromium')
-            if sparse_html(result) and html_word_count(result) == 0:
-                raise FetchFailed("Chromium returned empty HTML")
-            return result
-        finally:
-            try:
-                await asyncio.wait_for(session.close(), timeout=15)
-            except Exception as exc:
-                print(f"    Chromium cleanup failed: {exc}")
-
     async def fetch(self, url: str) -> FetchedPage:
         for attempt in range(1, FETCH_ATTEMPTS + 1):
-            primary = None
             try:
                 if self.session is None:
                     self.session = LightpandaSession(FETCH_TIMEOUT)
-                primary = await asyncio.wait_for(self.session.fetch(url), FETCH_DEADLINE)
-                if primary.status >= 400:
-                    raise FetchFailed(f"Lightpanda HTTP {primary.status}")
-                if not sparse_html(primary):
-                    return primary
-                print(f"    Chromium fallback: {url} (Lightpanda returned {html_word_count(primary)} words)")
+                page = await asyncio.wait_for(self.session.fetch(url), FETCH_DEADLINE)
+                if page.status in (403, 408, 425, 429) or page.status >= 500:
+                    raise FetchFailed(f"Lightpanda HTTP {page.status}")
+                if (200 <= page.status < 400
+                        and "html" in page.headers.get("content-type", "").lower()
+                        and not page.body.strip()):
+                    raise FetchFailed("Lightpanda returned empty HTML")
+                return page
             except Exception as exc:
-                primary = None
-                print(f"    Chromium fallback: {url} ({type(exc).__name__}: {exc})")
                 await self.close()
-            try:
-                fallback = await self.chromium_fetch(url)
-                if primary is not None and (
-                    fallback.status >= 400 or html_word_count(fallback) < html_word_count(primary)
-                ):
-                    if html_word_count(primary) > 0:
-                        return primary
-                return fallback
-            except Exception as exc:
-                if primary is not None and html_word_count(primary) > 0:
-                    print(f"    keeping nonempty Lightpanda response; Chromium failed: {exc}")
-                    return primary
-                await self.close()
-                print(f"    retry {attempt}/{FETCH_ATTEMPTS}: {url} ({type(exc).__name__}: {exc})")
+                print(f"    Lightpanda attempt {attempt}/{FETCH_ATTEMPTS} failed: "
+                      f"{url} ({type(exc).__name__}: {exc})")
                 if attempt == FETCH_ATTEMPTS:
-                    raise FetchFailed(f"Both browsers failed after {attempt} attempts: {url}") from exc
+                    raise FetchFailed(f"Lightpanda failed after {attempt} attempts: {url}") from exc
                 await asyncio.sleep(2 ** attempt)
 
 
 async def save_page(session: RecoveringSession, url: str, out_dir: Path,
                     used_names: dict[str, str],
                     restart: bool = False) -> tuple[list[str] | None, bool]:
-    """Fetch one URL and save its HTML.
-
-    Returns ``(links or None, reused)``. Failed and HTTP error responses are
-    not saved. A page
-    already on disk is re-read instead of re-fetched, unless ``restart`` forces
-    a fresh copy.
-    """
     path = page_file(url, out_dir, used_names)
 
     if not restart and path.exists():
@@ -291,12 +220,14 @@ async def save_page(session: RecoveringSession, url: str, out_dir: Path,
 
     content_type = str(page.headers.get("content-type", "")).lower()
     if "html" not in content_type or page.status >= 400:
-        print(f"    skip {url} ({page.status})")
+        print(f"    skip {url} ({page.status}, {content_type or 'unknown content type'})")
         if used_names.get(path.name) == url:
             used_names.pop(path.name)
         return None, False
 
-    path.write_bytes(page.body)
+    temporary = path.with_name(path.name + ".download.tmp")
+    temporary.write_bytes(page.body)
+    temporary.replace(path)
     links = extract_links(page.body, url)
     print(f"    saved {path.name} ({page.status}, {page.backend}) -> {len(links)} links")
     return links, False
@@ -304,14 +235,7 @@ async def save_page(session: RecoveringSession, url: str, out_dir: Path,
 
 async def crawl_host(session: RecoveringSession, seed: str, root: Path,
                      restart: bool = False, recover_failed: bool = False) -> tuple[int, bool]:
-    """Breadth-first crawl of one hostname.
-
-    Returns ``(pages accounted for, was skipped)``. Progress is written every
-    25 processed URLs and on exit, including interruption. Existing
-    pages without a state file are reused while rebuilding progress from the
-    seed.
-    """
-    host = host_of(seed)
+    host = canonical_host(host_of(seed))
     if not host:
         print(f"  skip (no hostname): {seed}")
         return 0, False
@@ -342,6 +266,9 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
               f"from saved HTML")
 
     failed = dict(state.get("failed", {})) if state is not None else {}
+    consecutive_failures = int((state or {}).get("consecutive_failures", 0))
+    cooldown_until = (state or {}).get("cooldown_until")
+    last_host_error = (state or {}).get("last_host_error")
 
     if state is None:
         queue = deque([normalize(seed)])
@@ -353,18 +280,21 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
             u for u in state.get("queue", [])
             if isinstance(u, str) and should_follow(u, host, seed)
         ))
-        seen = {u for u in state.get("seen", []) if isinstance(u, str)}
+        seen = set({url_key(u): u for u in state.get("seen", []) if isinstance(u, str)}.values())
         used_names = {k: v for k, v in state.get("used_names", {}).items()}
         saved = int(state.get("saved", 0))
         print(f"  {host}: resuming ({len(queue)} queued, {saved} saved)")
 
+    seen_keys = {url_key(url) for url in seen}
+    failed_keys = {url_key(url) for url in failed}
     variants = Counter(urlsplit(url).path for url in seen | set(failed) if urlsplit(url).query)
     pending = queue
     queue = deque()
     queued: set[str] = set()
 
     def enqueue(url: str) -> None:
-        if url in seen or url in queued or url in failed:
+        key = url_key(url)
+        if key in seen_keys or key in queued or key in failed_keys:
             return
         parts = urlsplit(url)
         if parts.query:
@@ -372,12 +302,13 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
                 return
             variants[parts.path] += 1
         queue.append(url)
-        queued.add(url)
+        queued.add(key)
 
     for url in pending:
-        if url not in seen and url not in queued and url not in failed:
+        key = url_key(url)
+        if key not in seen_keys and key not in queued and key not in failed_keys:
             queue.append(url)
-            queued.add(url)
+            queued.add(key)
             parts = urlsplit(url)
             if parts.query:
                 variants[parts.path] += 1
@@ -392,33 +323,65 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
             "failed": failed,
             "used_names": used_names,
             "saved": saved,
+            "aliases": (state or {}).get("aliases", [host]),
+            "identity_version": 1,
+            "consecutive_failures": consecutive_failures,
+            "cooldown_until": cooldown_until,
+            "last_host_error": last_host_error,
         })
 
     checkpoint()
     pages_since_save = 0
     finished = False
     try:
-        while queue and saved < HOST_PAGE_CEILING:
+        while queue:
+            if cooldown_until:
+                delay = (datetime.fromisoformat(cooldown_until)
+                         - datetime.now(timezone.utc)).total_seconds()
+                if delay > 0:
+                    print(f"  {host}: cooling down until {cooldown_until}; "
+                          f"{len(queue)} URLs preserved", flush=True)
+                    await session.close()
+                    await asyncio.sleep(delay)
+                cooldown_until = None
+                consecutive_failures = 0
+                checkpoint()
             url = queue.popleft()
-            queued.remove(url)
+            key = url_key(url)
+            queued.remove(key)
             try:
                 links, reused = await save_page(session, url, out_dir, used_names,
                                         restart=restart)
             except FetchFailed as exc:
-                failed[url] = {
+                # Keep URLs pending during host outages.
+                queue.append(url)
+                queued.add(key)
+                consecutive_failures += 1
+                last_host_error = {
+                    "url": url,
                     "error": str(exc),
                     "cause": str(exc.__cause__) if exc.__cause__ else str(exc),
                     "attempts": FETCH_ATTEMPTS,
                     "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
-                links, reused = None, False
-                print(f"  {host}: failed; URL excluded from future resumes ({exc})")
+                if consecutive_failures >= HOST_FAILURE_LIMIT:
+                    cooldown_until = datetime.fromtimestamp(
+                        time.time() + HOST_COOLDOWN_SECONDS, timezone.utc).isoformat(timespec='seconds')
+                checkpoint()
+                print(f"  {host}: URL kept queued after exhausted retries "
+                      f"({consecutive_failures}/{HOST_FAILURE_LIMIT} consecutive failures): {url}")
+                if not cooldown_until:
+                    await asyncio.sleep(REQUEST_DELAY)
+                continue
             except BaseException:
                 queue.appendleft(url)
-                queued.add(url)
+                queued.add(key)
                 raise
-            if url not in failed:
+            consecutive_failures = 0
+            last_host_error = None
+            if key not in failed_keys:
                 seen.add(url)
+                seen_keys.add(key)
             if links is not None:
                 saved += 1
                 for link in links:
@@ -434,8 +397,7 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
     finally:
         checkpoint(done=finished)
 
-    tag = "complete" if finished else f"safety ceiling reached ({HOST_PAGE_CEILING:,} pages)"
-    print(f"  {host}: {saved} page(s), {len(failed)} failed, {tag} -> {out_dir}")
+    print(f"  {host}: {saved} page(s), {len(failed)} failed, complete -> {out_dir}")
     return saved, False
 
 
@@ -461,14 +423,20 @@ async def main() -> None:
     root = Path(args.output).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
+    with crawl_lock(root):
+        await run_crawl(seeds, root, args)
+
+
+async def run_crawl(seeds, root, args):
     mode = "restart" if args.restart else "resume"
     print(f"crawling {len(seeds)} seed(s) into {root} "
-          f"({mode} mode; {HOST_WORKERS} workers; Lightpanda with Chromium fallback)")
+          f"({mode} mode; {HOST_WORKERS} workers; "
+          f"Lightpanda only)")
 
     pending = asyncio.Queue()
     scheduled_hosts = set()
     for index, seed in enumerate(seeds, start=1):
-        host = host_of(seed)
+        host = canonical_host(host_of(seed))
         if host not in scheduled_hosts:
             scheduled_hosts.add(host)
             pending.put_nowait((index, seed))
@@ -494,12 +462,40 @@ async def main() -> None:
         return total, skipped
 
     tasks = [asyncio.create_task(worker()) for _ in range(min(HOST_WORKERS, pending.qsize()))]
-    try:
-        results = await asyncio.gather(*tasks)
-    finally:
+    stopping_at = None
+
+    def request_stop(signum, frame):
+        nonlocal stopping_at
+        if stopping_at is not None:
+            if time.monotonic() - stopping_at >= 30:
+                signal.default_int_handler(signum, frame)
+            return
+        stopping_at = time.monotonic()
+        print("\nStopping: saving progress and closing browsers. Please wait. "
+              "Ctrl+C after 30 seconds forces exit.", flush=True)
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            if not task.done() and not task.cancelling():
+                task.cancel()
+
+    previous_handler = signal.signal(signal.SIGINT, request_stop)
+    try:
+        try:
+            results = await asyncio.gather(*tasks)
+        except asyncio.CancelledError:
+            if stopping_at is None:
+                raise
+            results = []
+    finally:
+        try:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+    if stopping_at is not None:
+        print("Stopped. Progress saved and browser cleanup finished.")
+        return
     total = sum(count for count, _ in results)
     skipped = sum(count for _, count in results)
 

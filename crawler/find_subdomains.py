@@ -1,11 +1,4 @@
-"""Find live subdomains for every university in seed.csv using SubdomainX.
-
-The walk over seed.csv is resumable. Progress is written after every domain to
-``subdomains_state.json`` (domains finished, URLs found so far) and the flat
-``full_urls.json`` is rewritten in step, so an interrupt never loses a whole run
-and a re-run skips the domains already done. Delete the state file, or pass
-``--restart``, to enumerate every domain again.
-"""
+"""Find live university subdomains with resumable SubdomainX enumeration."""
 
 import argparse
 import asyncio
@@ -17,6 +10,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import aiohttp
+
+from url_identity import canonical_host
 
 try:
     from subdomainx.__main__ import SubdomainX
@@ -35,7 +30,6 @@ URLS_FILE = Path(__file__).resolve().parent / "full_urls.json"
 
 
 def load_progress(path: Path = STATE_FILE) -> tuple[set[str], set[str]]:
-    """Return (domains already enumerated, URLs found so far)."""
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -75,11 +69,7 @@ def load_domains(path="seed.csv"):
 
 
 def make_config(domain):
-    """Minimal SubdomainX config for a passive-only run.
-
-    HTTP checking is done by this script, so SubdomainX's own probe/resolve
-    passes stay off.
-    """
+    """Disable SubdomainX probes; this script checks HTTP availability."""
     return types.SimpleNamespace(
         domain=domain,
         concurrency=500,
@@ -105,11 +95,7 @@ async def find_subdomains(domain):
 
 
 async def live_scheme(session, semaphore, host):
-    """Return "https" or "http" if host answers over HTTP(S), else None.
-
-    HTTPS is tried first. A response with any status code means a server is
-    listening; connection/TLS/DNS errors fall through to the next scheme.
-    """
+    """Any HTTP status counts as live; prefer HTTPS."""
     async with semaphore:
         for _ in range(HTTP_ATTEMPTS):
             for scheme in ("https", "http"):
@@ -143,13 +129,20 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--restart", action="store_true",
                         help="ignore saved progress and enumerate every domain again")
+    parser.add_argument("--domain", action="append",
+                        help="enumerate only this domain; append results to the existing URL list")
     args = parser.parse_args()
 
-    domains = sorted(load_domains())
+    domains = sorted({canonical_host(d.strip()) for d in args.domain}
+                     if args.domain else load_domains(Path(__file__).with_name("seed.csv")))
+    done, urls = load_progress(STATE_FILE)
+    if URLS_FILE.exists():
+        urls.update(json.loads(URLS_FILE.read_text(encoding="utf-8")))
     if args.restart:
-        done, urls = set(), set()
-    else:
-        done, urls = load_progress()
+        if args.domain:
+            done.difference_update(domains)
+        else:
+            done, urls = set(), set()
 
     for index, domain in enumerate(domains, start=1):
         if domain in done:
@@ -163,24 +156,30 @@ async def main():
             print(f"  passive scan failed ({type(e).__name__}: {e})")
             found = set()
 
-        candidates = {domain}
+        candidates = {domain, f"www.{domain}"}
         for n in found:
             n = n.strip().lower().lstrip("*.")
-            if n.endswith(domain):
+            if n == domain or n.endswith("." + domain):
                 candidates.add(n)
 
         alive = await check_hosts(candidates)
-        for host, scheme in alive.items():
-            urls.add(f"{scheme}://{host}")
+        existing = {canonical_host(urlparse(url).hostname or "") for url in urls}
+        added = 0
+        for host in sorted(alive, key=lambda h: (canonical_host(h), h.startswith("www."))):
+            key = canonical_host(host)
+            if key not in existing:
+                urls.add(f"{alive[host]}://{host}")
+                existing.add(key)
+                added += 1
 
-        print(f"  {len(found)} discovered, {len(alive)} live, {len(urls)} urls so far\n")
+        print(f"  {len(found)} discovered, {len(alive)} live, {added} added, {len(urls)} urls so far\n")
 
         done.add(domain)
-        save_progress(done, urls)
-        save_urls(urls)
+        save_progress(done, urls, STATE_FILE)
+        save_urls(urls, URLS_FILE)
 
-    save_progress(done, urls)
-    save_urls(urls)
+    save_progress(done, urls, STATE_FILE)
+    save_urls(urls, URLS_FILE)
     print("done:", len(urls), "urls saved to full_urls.json")
 
 

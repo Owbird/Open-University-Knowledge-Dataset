@@ -13,6 +13,33 @@ BLOCKED_RESOURCES = {
 }
 
 
+async def close_resource(close, timeout=5):
+    """Bound each shutdown step so later resources still get released."""
+    try:
+        await asyncio.wait_for(close(), timeout)
+        return True
+    except Exception as exc:
+        print(f'    browser cleanup failed: {type(exc).__name__}: {exc}')
+        return False
+
+
+async def finish_startup(start):
+    startup = asyncio.create_task(start())
+    try:
+        return await asyncio.shield(startup)
+    except asyncio.CancelledError:
+        try:
+            await startup
+        except Exception:
+            pass
+        raise
+
+
+async def enter_resource(stack, resource):
+    stack.push_async_callback(close_resource, resource.__aexit__)
+    return await finish_startup(resource.__aenter__)
+
+
 @dataclass
 class FetchedPage:
     status: int
@@ -37,19 +64,21 @@ class LightpandaSession:
     async def start(self):
         self.stack = AsyncExitStack()
         try:
-            driver = await self.stack.enter_async_context(async_playwright())
-            server = await self.stack.enter_async_context(AsyncCDPServer(
+            driver = await enter_resource(self.stack, async_playwright())
+            server = await enter_resource(self.stack, AsyncCDPServer(
                 args=['--http-timeout', str(self.timeout),
                       '--http-connect-timeout', str(self.timeout)],
                 env={'LIGHTPANDA_DISABLE_TELEMETRY': 'true',
                      'LIGHTPANDA_DISABLE_CORE_DUMP': '1'},
             ))
+            # Playwright uses its Chromium CDP client to connect to Lightpanda;
+            # this does not launch a Chromium browser.
             browser = await driver.chromium.connect_over_cdp(
                 server.ws_endpoint, timeout=self.timeout,
             )
-            self.stack.push_async_callback(browser.close)
+            self.stack.push_async_callback(close_resource, browser.close)
             self.context = await browser.new_context()
-            self.stack.push_async_callback(self.context.close)
+            self.stack.push_async_callback(close_resource, self.context.close)
             await self.context.route('**/*', self.route_request)
         except BaseException:
             await self.close()
@@ -77,4 +106,5 @@ class LightpandaSession:
                 body = (await page.content()).encode(encoding, errors='xmlcharrefreplace')
             return FetchedPage(response.status, headers, body, page.url, 'lightpanda')
         finally:
-            await asyncio.wait_for(page.close(), 5)
+            if not await close_resource(page.close):
+                await self.close()
