@@ -2,10 +2,9 @@
 """Build a file inventory with recorded source URLs and duplicate hashes."""
 import argparse
 import csv
-import hashlib
 import json
-import os
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -65,16 +64,20 @@ FIELDS = ['institution', 'institution_domain', 'domain', 'source_url',
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     script_dir = Path(__file__).resolve().parent
-    parser.add_argument('data', nargs='?', default=script_dir.parent / 'data',
-                        type=Path, help='Default: ../crawler/data relative to this script')
     parser.add_argument('-o', '--output', default=script_dir / 'inventory.csv',
                         type=Path, help='Default: inventory.csv beside this script')
     parser.add_argument('--institutions', type=Path)
     parser.add_argument('--url-map', type=Path)
+    parser.add_argument('--snapshot', help='Read a PostgreSQL crawl snapshot')
     args = parser.parse_args()
-    root = args.data.resolve()
-    if not root.is_dir():
-        parser.error(f'Data directory not found: {root}')
+    sys.path.insert(0, str(script_dir.parent))
+    from postgres.crawl_store import open_snapshot
+
+    with open_snapshot(args.snapshot) as store:
+        return build_catalogue(args, parser, store)
+
+
+def build_catalogue(args, parser, store):
     mapping = dict(INSTITUTIONS)
     if args.institutions:
         extra = json.loads(args.institutions.read_text(encoding='utf-8'))
@@ -95,69 +98,57 @@ def main():
                 urls[key] = url
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    excluded = {output}
-    for supplied in (args.url_map, args.institutions):
-        if supplied:
-            excluded.add(supplied.resolve())
-    def eligible_file(path):
+    def eligible_name(path):
         return (path.name not in {'.crawl_state.json', '.crawl_state.json.tmp', '.crawl.lock'}
-                and not path.name.endswith(('.download.tmp', '.merge.tmp'))
-                and not path.is_symlink() and path.resolve() not in excluded
-                and path.is_file())
+                and not path.name.endswith(('.download.tmp', '.merge.tmp')))
 
-    total_files = 0
-    for current, folders, filenames in os.walk(root, followlinks=False):
-        folders[:] = [d for d in folders if not (Path(current) / d).is_symlink()]
-        total_files += sum(eligible_file(Path(current) / name) for name in filenames)
+    seen, unknown, counts = {}, Counter(), Counter()
 
-    seen, unknown = {}, Counter()
-    counts = Counter()
-    with output.open('w', encoding='utf-8', newline='') as stream:
-        writer = csv.DictWriter(stream, fieldnames=FIELDS)
-        writer.writeheader()
-        def walk_error(error):
-            counts['walk_errors'] += 1
-            print(f'Cannot scan directory: {error}', file=sys.stderr)
-        for current, folders, filenames in os.walk(root, followlinks=False, onerror=walk_error):
-            folders[:] = sorted(d for d in folders if not (Path(current) / d).is_symlink())
-            state_urls = {}
-            state_file = Path(current) / '.crawl_state.json'
-            if state_file.is_file():
-                try:
-                    state = json.loads(state_file.read_text(encoding='utf-8'))
-                    names = state.get('used_names', {})
-                    if not isinstance(names, dict):
-                        raise ValueError('used_names must be an object')
-                    state_urls = {k: v for k, v in names.items()
-                                  if isinstance(k, str) and isinstance(v, str)}
-                except (OSError, ValueError, AttributeError) as error:
-                    counts['state_errors'] += 1
-                    print(f'Cannot read URL mapping {state_file}: {error}', file=sys.stderr)
-            for filename in sorted(filenames):
-                path = Path(current) / filename
-                if not eligible_file(path):
-                    continue
-                relative = path.relative_to(root)
+    def state_names(directory):
+        state_file = directory / '.crawl_state.json'
+        try:
+            raw = store.read(state_file.as_posix())
+            state = json.loads(raw) if raw is not None else {}
+            names = state.get('used_names', {})
+            if not isinstance(names, dict):
+                raise ValueError('used_names must be an object')
+            return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str)}
+        except (OSError, ValueError, AttributeError) as error:
+            counts['state_errors'] += 1
+            print(f'Cannot read URL mapping {state_file}: {error}', file=sys.stderr)
+            return {}
+
+    files = (
+        (Path(relative), size, fingerprint)
+        for relative, size, fingerprint in store.inventory_files()
+        if eligible_name(Path(relative))
+    )
+    previous_directory = None
+    with tempfile.TemporaryDirectory(prefix='.catalogue-', dir=output.parent) as staging:
+        temporary = Path(staging) / output.name
+        with (store.rebuild_inventory(FIELDS) as save,
+              temporary.open('w', encoding='utf-8', newline='') as stream):
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            for relative, size, fingerprint in files:
+                if relative.parent != previous_directory:
+                    previous_directory = relative.parent
+                    state_urls = state_names(previous_directory)
                 domain = relative.parts[0].lower() if len(relative.parts) > 1 else ''
                 institution_domain = next((d for d in domains if domain == d or domain.endswith('.' + d)), '')
-                local = path.relative_to(root.parent).as_posix()
-                override_url = urls.get(local) or urls.get(str(path)) or ''
-                url = override_url or state_urls.get(filename, '')
+                local = (Path('data') / relative).as_posix()
+                override_url = urls.get(local, '')
+                url = override_url or state_urls.get(relative.name, '')
                 url_status = ('crawl_metadata' if override_url else
                               'crawl_state' if url else 'unresolved')
                 record = dict.fromkeys(FIELDS, '')
                 record.update(institution=mapping.get(institution_domain, ''),
                               institution_domain=institution_domain, domain=domain,
                               source_url=url, url_status=url_status,
-                              local_path=local, file_type=path.suffix.lower().lstrip('.') or 'unknown')
+                              local_path=local, file_type=relative.suffix.lower().lstrip('.') or 'unknown')
                 try:
-                    digest = hashlib.sha256()
-                    size = 0
-                    with path.open('rb') as source:
-                        for block in iter(lambda: source.read(1024 * 1024), b''):
-                            digest.update(block)
-                            size += len(block)
-                    fingerprint = digest.hexdigest()
+                    if size is None or fingerprint is None:
+                        raise OSError('Missing archived file size or SHA-256 digest')
                     record.update(size_bytes=size, sha256=fingerprint,
                                   duplicate_of=seen.get(fingerprint, ''))
                     seen.setdefault(fingerprint, local)
@@ -170,16 +161,20 @@ def main():
                 counts['files'] += 1
                 counts['urls_resolved'] += bool(url)
                 writer.writerow(record)
+                save({field: str(record[field]) for field in FIELDS})
                 if counts['files'] % 1000 == 0:
-                    print(f"Scanned {counts['files']:,}/{total_files:,} files", file=sys.stderr)
+                    print(f"Scanned {counts['files']:,} files", file=sys.stderr)
+            if counts['file_errors'] or counts['state_errors']:
+                raise ValueError('Inventory rebuild failed because archived file metadata could not be read')
+        temporary.replace(output)
     print(f"Saved {counts['files']:,} rows to {output}")
     print(f"Exact duplicates: {counts['duplicates']:,}; URLs resolved: {counts['urls_resolved']:,}")
-    print(f"Read errors: {counts['file_errors']:,}; directory errors: {counts['walk_errors']:,}; state errors: {counts['state_errors']:,}")
+    print(f"Read errors: {counts['file_errors']:,}; state errors: {counts['state_errors']:,}")
     if unknown:
         print('Unmapped domains (add them with --institutions):')
         for domain, count in sorted(unknown.items()):
             print(f'  {domain}: {count:,} files')
-    return 1 if counts['file_errors'] or counts['walk_errors'] or counts['state_errors'] else 0
+    return 0
 
 
 if __name__ == '__main__':

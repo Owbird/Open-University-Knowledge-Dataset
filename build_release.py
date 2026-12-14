@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert the JSONL corpus to Parquet and a small CSV preview."""
+"""Export a PostgreSQL corpus to Parquet and a small CSV preview."""
 import argparse
 import csv
 import json
@@ -31,22 +31,6 @@ def positive_int(value):
     if number < 1:
         raise argparse.ArgumentTypeError('must be at least 1')
     return number
-
-
-def records(path):
-    with path.open(encoding='utf-8') as source:
-        for line_number, line in enumerate(source, 1):
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-                if not isinstance(record, dict) or not record:
-                    raise ValueError('expected a nonempty JSON object')
-                yield {key: json.dumps(value, ensure_ascii=False)
-                       if isinstance(value, (list, dict)) else value
-                       for key, value in public_record(record).items()}
-            except ValueError as error:
-                raise ValueError(f'{path}:{line_number}: {error}') from error
 
 
 def release_readme(count, sample_count, columns):
@@ -111,14 +95,18 @@ navigation, incomplete content, or extraction errors. Source websites may change
 '''
 
 
-def build_release(corpus, output_dir, sample_rows=5, batch_size=1000):
+def build_release(documents, output_dir, sample_rows=5, batch_size=1000):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    rows = records(corpus)
+    rows = (
+        {key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict)) else value
+         for key, value in public_record(record).items()}
+        for record in documents
+    )
     first = next(rows, None)
     if first is None:
-        raise ValueError(f'{corpus}: corpus contains no documents')
+        raise ValueError('Snapshot corpus contains no documents')
     schema = pa.Table.from_pylist([first]).schema
     columns = schema.names
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -150,13 +138,16 @@ def build_release(corpus, output_dir, sample_rows=5, batch_size=1000):
 def main():
     root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--corpus', type=Path, default=root / 'indexer/corpus.jsonl')
+    parser.add_argument('--snapshot', help='PostgreSQL snapshot name')
     parser.add_argument('--output-dir', type=Path, default=root / 'release')
     parser.add_argument('--sample-rows', type=positive_int, default=5)
     parser.add_argument('--batch-size', type=positive_int, default=1000)
     args = parser.parse_args()
     try:
-        count = build_release(args.corpus, args.output_dir, args.sample_rows, args.batch_size)
+        from postgres.crawl_store import open_snapshot
+
+        with open_snapshot(args.snapshot) as store, store.document_rows() as documents:
+            count = build_release(documents, args.output_dir, args.sample_rows, args.batch_size)
     except ImportError:
         parser.exit(1, 'Install release dependencies: python -m pip install -r requirements.txt\n')
     except (OSError, ValueError) as error:

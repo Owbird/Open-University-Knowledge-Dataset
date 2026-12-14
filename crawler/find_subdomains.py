@@ -3,9 +3,8 @@
 import argparse
 import asyncio
 import csv
-import json
+import sys
 import types
-from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -24,37 +23,6 @@ except ImportError as exc:
 HTTP_CONCURRENCY = 100
 HTTP_TIMEOUT = 15
 HTTP_ATTEMPTS = 2
-
-STATE_FILE = Path(__file__).resolve().parent / "subdomains_state.json"
-URLS_FILE = Path(__file__).resolve().parent / "full_urls.json"
-
-
-def load_progress(path: Path = STATE_FILE) -> tuple[set[str], set[str]]:
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return set(), set()
-    done = {d for d in state.get("done", []) if isinstance(d, str)}
-    urls = {u for u in state.get("urls", []) if isinstance(u, str)}
-    return done, urls
-
-
-def save_progress(done: set[str], urls: set[str], path: Path = STATE_FILE) -> None:
-    state = {
-        "done": sorted(done),
-        "urls": sorted(urls),
-        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    tmp.replace(path)
-
-
-def save_urls(urls: set[str], path: Path = URLS_FILE) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(sorted(urls), indent=2), encoding="utf-8")
-    tmp.replace(path)
-
 
 def load_domains(path="seed.csv"):
     domains = set()
@@ -127,6 +95,7 @@ async def check_hosts(candidates):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", help="PostgreSQL snapshot name")
     parser.add_argument("--restart", action="store_true",
                         help="ignore saved progress and enumerate every domain again")
     parser.add_argument("--domain", action="append",
@@ -135,9 +104,15 @@ async def main():
 
     domains = sorted({canonical_host(d.strip()) for d in args.domain}
                      if args.domain else load_domains(Path(__file__).with_name("seed.csv")))
-    done, urls = load_progress(STATE_FILE)
-    if URLS_FILE.exists():
-        urls.update(json.loads(URLS_FILE.read_text(encoding="utf-8")))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from postgres.crawl_store import open_snapshot
+
+    with open_snapshot(args.snapshot, writable=True) as store:
+        await discover(domains, args, store)
+
+
+async def discover(domains, args, store):
+    done, urls = store.discovery_progress()
     if args.restart:
         if args.domain:
             done.difference_update(domains)
@@ -175,12 +150,10 @@ async def main():
         print(f"  {len(found)} discovered, {len(alive)} live, {added} added, {len(urls)} urls so far\n")
 
         done.add(domain)
-        save_progress(done, urls, STATE_FILE)
-        save_urls(urls, URLS_FILE)
+        store.save_discovery(done, urls)
 
-    save_progress(done, urls, STATE_FILE)
-    save_urls(urls, URLS_FILE)
-    print("done:", len(urls), "urls saved to full_urls.json")
+    store.save_discovery(done, urls)
+    print(f"done: {len(urls)} URLs saved in PostgreSQL snapshot {store.name}")
 
 
 if __name__ == "__main__":

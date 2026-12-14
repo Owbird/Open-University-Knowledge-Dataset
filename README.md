@@ -27,18 +27,35 @@ The pipeline consists of three main stages:
 
 ## Setup
 
-**Requirements:** Python 3.12, a Unix-based system with `fcntl` support, and Git.
+**Requirements:** Python 3.12, PostgreSQL 18, and Git.
 
 From the repository root:
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-python -m pip install -r crawler/requirements.txt
+python -m pip install -r crawler/requirements.txt -r requirements.txt
 python -m pip install beautifulsoup4
 ```
 
 The Lightpanda package provides the browser binary, so a separate Chromium installation is not required.
+
+## PostgreSQL pipeline
+
+Set `DATABASE_URL` in the environment or repository `.env`. The crawler
+requirements include the PostgreSQL dependencies. To initialise the schema
+and import an existing crawl, follow the
+[import instructions](postgres/README.md).
+
+The pipeline selects the database's snapshot automatically when there is
+exactly one. Use `--snapshot NAME` to select among several snapshots or to
+name a new crawl. The catalogue and corpus builder publish their standard
+CSV and JSON exports alongside the database records. The release builder
+reads the corpus from PostgreSQL and produces Parquet and a CSV preview.
+
+Run the catalogue again after changing the crawl. Rebuilding the catalogue
+clears the snapshot's previous corpus and audit records. Run the corpus
+builder next to regenerate them.
 
 ## Run the Pipeline
 
@@ -50,7 +67,7 @@ Configure the target institutions in `crawler/seed.csv`, then run:
 python crawler/find_subdomains.py
 ```
 
-Discovered URLs are saved to `crawler/full_urls.json`. Discovery progress is checkpointed for subsequent runs.
+Discovered URLs and discovery progress are saved in the PostgreSQL snapshot.
 
 ### 2. Crawl web pages
 
@@ -58,7 +75,7 @@ Discovered URLs are saved to `crawler/full_urls.json`. Discovery progress is che
 python crawler/crawl.py
 ```
 
-HTML files and crawl checkpoints are stored under `data/`.
+HTML response bytes and crawl checkpoints are stored in PostgreSQL.
 
 The crawler follows links within each host, filters crawl traps, retries transient failures, and supports resuming interrupted crawls.
 
@@ -100,6 +117,15 @@ Extracts textual content from downloaded HTML, preserves table information, dedu
 | `indexer/corpus_errors.jsonl` | Extraction errors                                          |
 | `indexer/corpus_audit.jsonl`  | Exclusions and quality-review records                      |
 
+### 5. Build the public release
+
+```bash
+python build_release.py
+```
+
+This command reads the PostgreSQL corpus and generates the release files
+under `release/`. Check crawl progress with `python crawler/monitor.py --once`.
+
 ## Data Access and Usage
 
 The public dataset is distributed in **Apache Parquet format** with ZSTD compression. It contains **149,457 documents** and **17 fields**, organized as follows:
@@ -119,7 +145,7 @@ The release includes:
 | `corpus.parquet` | Full dataset containing 149,457 documents |
 | `sample.csv` | Five sample records for quick inspection |
 
-The internal processing pipeline continues to generate `indexer/corpus.jsonl`, while Parquet serves as the public distribution format.
+The corpus builder generates `indexer/corpus.jsonl` as an export. The public release is generated from PostgreSQL in Parquet format.
 
 ## Data Access and Usage
 

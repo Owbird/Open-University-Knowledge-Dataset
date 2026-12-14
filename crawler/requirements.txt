@@ -3,3 +3,5 @@ aiohttp
 lxml
 lightpanda==1.0.2
 playwright==1.63.0
+
+-r ../postgres/requirements.txt

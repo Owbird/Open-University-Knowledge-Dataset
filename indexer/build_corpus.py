@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Extract downloaded HTML into a full-text JSONL corpus."""
 import argparse
-import csv
 import hashlib
 import json
 import re
 import sys
+import tempfile
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from datetime import datetime
 
 
@@ -167,148 +167,132 @@ def extract(raw):
     return clean_page(raw)[:3]
 
 
-def source_path(value, root):
-    path = Path(value)
-    if path.is_absolute():
-        candidate = path.resolve()
-    else:
-        parts = path.parts
-        if '..' in parts:
-            raise ValueError('Parent traversal in inventory path')
-        if parts and parts[0] == root.name:
-            parts = parts[1:]
-        candidate = root.joinpath(*parts).resolve()
-    if not candidate.is_relative_to(root):
-        raise ValueError('Source path is outside the data directory')
-    if not candidate.is_file():
-        raise FileNotFoundError(candidate)
-    return candidate
-
-
 def main():
     here = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--inventory', type=Path, default=here / 'inventory.csv')
-    parser.add_argument('--data', type=Path, default=here.parent / 'data')
     parser.add_argument('--output', type=Path, default=here / 'corpus.jsonl')
+    parser.add_argument('--snapshot', help='Read and index a PostgreSQL crawl snapshot')
     args = parser.parse_args()
+    sys.path.insert(0, str(here.parent))
+    from postgres.crawl_store import open_snapshot
+
+    with open_snapshot(args.snapshot) as store:
+        return build_corpus(args, parser, store)
+
+
+def build_corpus(args, parser, store):
     try:
         import bs4  # noqa: F401
     except ImportError:
         parser.error('Missing dependency. Run: pip install beautifulsoup4')
-    root = args.data.resolve()
-    inventory = args.inventory.resolve()
     output = args.output.resolve()
-    if not root.is_dir() or not inventory.is_file():
-        parser.error(f'Check input paths: inventory={inventory}, data={root}')
     errors = output.with_name(output.stem + '_errors.jsonl')
     summary = output.with_name(output.stem + '_summary.json')
     audit = output.with_name(output.stem + '_audit.jsonl')
     destinations = [output, errors, summary, audit]
-    if any(p == inventory or p.is_relative_to(root) for p in destinations):
-        parser.error('Output must be outside the raw data directory and cannot overwrite the inventory')
     output.parent.mkdir(parents=True, exist_ok=True)
-    temps = [p.with_name(p.name + '.tmp') for p in destinations]
     counts, institutions, seen = Counter(), Counter(), {}
-    csv.field_size_limit(10 * 1024 * 1024)
-    try:
-        with inventory.open(encoding='utf-8-sig', newline='') as source, \
-             temps[0].open('w', encoding='utf-8') as target, \
-             temps[1].open('w', encoding='utf-8') as error_log, \
-             temps[3].open('w', encoding='utf-8') as audit_log:
-            reader = csv.DictReader(source)
-            if 'local_path' not in (reader.fieldnames or []):
-                parser.error('Inventory requires a local_path column')
-            total_rows = sum(1 for _ in reader)
-            source.seek(0)
-            reader = csv.DictReader(source)
-            for row_number, row in enumerate(reader, 2):
-                counts['inventory_rows'] += 1
-                if counts['inventory_rows'] % 50 == 0:
-                    print(f"[{datetime.now()}] Processed {counts['inventory_rows']:,}/{total_rows:,} inventory rows", file=sys.stderr)
-                local = row.get('local_path') or ''
-                suffix = Path(local).suffix.lower()
-                if suffix not in {'.html', '.htm', '.xhtml'}:
-                    counts['skipped_non_html'] += 1
-                    continue
-                try:
-                    if not local.strip():
-                        raise ValueError('Empty local_path')
-                    path = source_path(local, root)
-                    raw = path.read_bytes()
-                    page = analyze_page(raw)
-                    title, text, encoding = page['title'], page['text'], page['encoding']
-                    reference = dict(row)
-                    reference['inventory_row'] = row_number
-                    reference['html_sha256'] = hashlib.sha256(raw).hexdigest()
-                    reference['cleaning_flags'] = page['flags']
-                    if page['exclusion'] or page['flags']:
-                        decision = 'excluded' if page['exclusion'] else 'review'
-                        audit_log.write(json.dumps({
-                            'decision': decision, 'reason': page['exclusion'],
-                            'flags': page['flags'], 'source': reference, 'title': title,
+    with tempfile.TemporaryDirectory(prefix='.corpus-', dir=output.parent) as staging:
+        temps = [Path(staging) / path.name for path in destinations]
+        with store.rebuild_corpus() as (save_document, save_audit, save_error):
+            with store.inventory_rows() as (total_rows, reader), \
+                 temps[0].open('w', encoding='utf-8') as target, \
+                 temps[1].open('w', encoding='utf-8') as error_log, \
+                 temps[3].open('w', encoding='utf-8') as audit_log:
+                for row_number, row in enumerate(reader, 2):
+                    counts['inventory_rows'] += 1
+                    if counts['inventory_rows'] % 50 == 0:
+                        print(f"[{datetime.now()}] Processed {counts['inventory_rows']:,}/{total_rows:,} inventory rows", file=sys.stderr)
+                    local = row.get('local_path') or ''
+                    suffix = Path(local).suffix.lower()
+                    if suffix not in {'.html', '.htm', '.xhtml'}:
+                        counts['skipped_non_html'] += 1
+                        continue
+                    try:
+                        if not local.strip():
+                            raise ValueError('Empty local_path')
+                        relative = PurePosixPath(local).relative_to('data')
+                        raw = store.read(relative.as_posix())
+                        if raw is None:
+                            raise FileNotFoundError(local)
+                        if hashlib.sha256(raw).hexdigest() != row['sha256']:
+                            raise ValueError('Archived file changed after the inventory was generated')
+                        page = analyze_page(raw)
+                        title, text, encoding = page['title'], page['text'], page['encoding']
+                        reference = dict(row)
+                        reference['inventory_row'] = row_number
+                        reference['html_sha256'] = hashlib.sha256(raw).hexdigest()
+                        reference['cleaning_flags'] = page['flags']
+                        if page['exclusion'] or page['flags']:
+                            decision = 'excluded' if page['exclusion'] else 'review'
+                            audit_record = {
+                                'decision': decision, 'reason': page['exclusion'],
+                                'flags': page['flags'], 'source': reference, 'title': title,
+                                'content_selection': page['content_selection'],
+                                'evidence': page['evidence'], 'text_excerpt': text[:1000],
+                            }
+                            audit_log.write(json.dumps(audit_record, ensure_ascii=False) + '\n')
+                            save_audit(audit_record)
+                            counts['audit_' + decision] += 1
+                        if page['exclusion']:
+                            counts['excluded_' + page['exclusion']] += 1
+                            continue
+                        doc_id = hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()
+                        text_hash = hashlib.sha256(normalize(text).encode('utf-8')).hexdigest()
+                        if text_hash in seen:
+                            seen[text_hash]['sources'].append(reference)
+                            seen[text_hash]['flags'] = sorted(set(seen[text_hash]['flags'] + page['flags']))
+                            counts['duplicate_text_documents'] += 1
+                            continue
+                        flags = list(page['flags'])
+                        if not row.get('source_url'):
+                            flags.append('missing_source_url')
+                            counts['missing_source_urls'] += 1
+                        if not row.get('institution'):
+                            flags.append('unknown_institution')
+                        record = {
+                            'document_id': doc_id,
+                            'institution': row.get('institution', ''),
+                            'institution_domain': row.get('institution_domain', ''),
+                            'domain': row.get('domain', ''),
+                            'source_url': row.get('source_url', ''),
+                            'url_status': row.get('url_status', 'unresolved'),
+                            'local_path': local,
+                            'title': title,
+                            'text': text,
+                            'encoding': encoding,
+                            'tables': page['tables'],
                             'content_selection': page['content_selection'],
-                            'evidence': page['evidence'], 'text_excerpt': text[:1000],
-                        }, ensure_ascii=False) + '\n')
-                        counts['audit_' + decision] += 1
-                    if page['exclusion']:
-                        counts['excluded_' + page['exclusion']] += 1
-                        continue
-                    relative = path.relative_to(root).as_posix()
-                    doc_id = hashlib.sha256(relative.encode('utf-8')).hexdigest()
-                    text_hash = hashlib.sha256(normalize(text).encode('utf-8')).hexdigest()
-                    if text_hash in seen:
-                        seen[text_hash]['sources'].append(reference)
-                        seen[text_hash]['flags'] = sorted(set(seen[text_hash]['flags'] + page['flags']))
-                        counts['duplicate_text_documents'] += 1
-                        continue
-                    flags = list(page['flags'])
-                    if not row.get('source_url'):
-                        flags.append('missing_source_url')
-                        counts['missing_source_urls'] += 1
-                    if not row.get('institution'):
-                        flags.append('unknown_institution')
-                    record = {
-                        'document_id': doc_id,
-                        'institution': row.get('institution', ''),
-                        'institution_domain': row.get('institution_domain', ''),
-                        'domain': row.get('domain', ''),
-                        'source_url': row.get('source_url', ''),
-                        'url_status': row.get('url_status', 'unresolved'),
-                        'local_path': local,
-                        'title': title,
-                        'text': text,
-                        'encoding': encoding,
-                        'tables': page['tables'],
-                        'content_selection': page['content_selection'],
-                        'character_count': len(text),
-                        'word_count': len(text.split()),
-                        'html_sha256': hashlib.sha256(raw).hexdigest(),
-                        'text_sha256': text_hash,
-                        'duplicate_text_of': '',
-                        'sources': [reference],
-                        'flags': flags,
-                    }
-                    seen[text_hash] = record
-                    counts['documents'] += 1
-                    counts['words'] += record['word_count']
-                    institutions[record['institution'] or '(unknown)'] += 1
-                except Exception as error:
-                    counts['errors'] += 1
-                    error_log.write(json.dumps({'inventory_row': row_number,
-                        'local_path': local, 'error': f'{type(error).__name__}: {error}'}, ensure_ascii=False) + '\n')
-            for record in seen.values():
-                target.write(json.dumps(record, ensure_ascii=False) + '\n')
-        report = {'counts': dict(counts), 'documents_by_institution': dict(sorted(institutions.items())),
-                  'inventory': str(inventory), 'data_directory': str(root), 'audit_log': str(audit),
-                  'extraction': 'Conservative HTML cleaning; main content selection; block/list structure and table HTML/cell metadata preserved; exclusions require corroborating signals; whitespace-normalized deduplication with all sources retained',
-                  'limitations': 'JavaScript and external CSS are not executed. Ambiguous pages are retained with review flags and audit records. Header relationships absent from source HTML are not inferred. Top-level metadata describes the first source; sources contains every inventory reference.'}
-        temps[2].write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+                            'character_count': len(text),
+                            'word_count': len(text.split()),
+                            'html_sha256': hashlib.sha256(raw).hexdigest(),
+                            'text_sha256': text_hash,
+                            'duplicate_text_of': '',
+                            'sources': [reference],
+                            'flags': flags,
+                        }
+                        seen[text_hash] = record
+                        counts['documents'] += 1
+                        counts['words'] += record['word_count']
+                        institutions[record['institution'] or '(unknown)'] += 1
+                    except Exception as error:
+                        counts['errors'] += 1
+                        error_record = {'inventory_row': row_number, 'local_path': local,
+                                        'error': f'{type(error).__name__}: {error}'}
+                        error_log.write(json.dumps(error_record, ensure_ascii=False) + '\n')
+                        save_error({'payload': error_record})
+                for record in seen.values():
+                    target.write(json.dumps(record, ensure_ascii=False) + '\n')
+                    save_document(record)
+            report = {'counts': dict(counts), 'documents_by_institution': dict(sorted(institutions.items())),
+                      'inventory': f'postgres:{store.name}/inventory',
+                      'data_directory': f'postgres:{store.name}/raw_files', 'audit_log': str(audit),
+                      'extraction': 'Conservative HTML cleaning; main content selection; block/list structure and table HTML/cell metadata preserved; exclusions require corroborating signals; whitespace-normalized deduplication with all sources retained',
+                      'limitations': 'JavaScript and external CSS are not executed. Ambiguous pages are retained with review flags and audit records. Header relationships absent from source HTML are not inferred. Top-level metadata describes the first source; sources contains every inventory reference.'}
+            temps[2].write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+            store.save_summary(report)
         for temp, destination in zip(temps, destinations):
             temp.replace(destination)
-    finally:
-        for temp in temps:
-            temp.unlink(missing_ok=True)
     print(f"Saved {counts['documents']:,} documents to {output}")
     print(f"Excluded: {sum(value for key, value in counts.items() if key.startswith('excluded_')):,}; "
           f"duplicates merged: {counts['duplicate_text_documents']:,}; errors: {counts['errors']:,}")

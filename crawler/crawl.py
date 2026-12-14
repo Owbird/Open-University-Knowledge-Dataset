@@ -5,13 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import fcntl
-import json
 import re
 import signal
+import sys
 import time
 from collections import Counter, deque
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -45,22 +43,6 @@ SKIP_PATTERNS = re.compile(
     r"([?&](replytocom|share|print|calendar|date|month|year)=|/citationstylelanguage/|/wp-json/|/feed(?:/|$))",
     re.I,
 )
-
-STATE_NAME = ".crawl_state.json"
-
-
-@contextmanager
-def crawl_lock(root):
-    with (root / '.crawl.lock').open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another crawler holds the data lock.')
-        try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-
 
 def host_of(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
@@ -114,15 +96,15 @@ def filename_for(url: str) -> str:
     return name
 
 
-def page_file(url: str, out_dir: Path, used_names: dict[str, str]) -> Path:
+def page_name(url: str, used_names: dict[str, str]) -> str:
     name = filename_for(url)
     if name in used_names and url_key(used_names[name]) != url_key(url):
         for existing_name, existing_url in used_names.items():
             if url_key(existing_url) == url_key(url):
-                return out_dir / existing_name
+                return existing_name
         name = f"{name[:-5]}_{hashlib.sha1(url_key(url).encode()).hexdigest()[:8]}.html"
     used_names.setdefault(name, url)
-    return out_dir / name
+    return name
 
 
 def extract_links(body: bytes, url: str) -> list[str]:
@@ -136,31 +118,6 @@ def extract_links(body: bytes, url: str) -> list[str]:
         if should_follow(href, host, url):
             links.append(normalize(urljoin(url, href)))
     return links
-
-
-def state_path(out_dir: Path) -> Path:
-    return out_dir / STATE_NAME
-
-
-def load_state(out_dir: Path) -> dict | None:
-    path = state_path(out_dir)
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return state if isinstance(state, dict) else None
-
-
-def save_state(out_dir: Path, state: dict) -> None:
-    state["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    path = state_path(out_dir)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
-
-
-def has_pages(out_dir: Path) -> bool:
-    return any(out_dir.glob("*.html"))
 
 
 class FetchFailed(RuntimeError):
@@ -201,56 +158,52 @@ class RecoveringSession:
                 await asyncio.sleep(2 ** attempt)
 
 
-async def save_page(session: RecoveringSession, url: str, out_dir: Path,
-                    used_names: dict[str, str],
+async def save_page(session: RecoveringSession, url: str, host: str,
+                    used_names: dict[str, str], store,
                     restart: bool = False) -> tuple[list[str] | None, bool]:
-    path = page_file(url, out_dir, used_names)
-
-    if not restart and path.exists():
-        links = extract_links(path.read_bytes(), url)
-        print(f"    reuse {path.name} -> {len(links)} links")
+    name = page_name(url, used_names)
+    key = f"{host}/{name}"
+    existing = None if restart else store.read(key)
+    if existing is not None:
+        links = extract_links(existing, url)
+        print(f"    reuse {name} -> {len(links)} links")
         return links, True
 
     try:
         page = await session.fetch(url)
     except Exception:
-        if used_names.get(path.name) == url:
-            used_names.pop(path.name)
+        if used_names.get(name) == url:
+            used_names.pop(name)
         raise
 
     content_type = str(page.headers.get("content-type", "")).lower()
     if "html" not in content_type or page.status >= 400:
         print(f"    skip {url} ({page.status}, {content_type or 'unknown content type'})")
-        if used_names.get(path.name) == url:
-            used_names.pop(path.name)
+        if used_names.get(name) == url:
+            used_names.pop(name)
         return None, False
 
-    temporary = path.with_name(path.name + ".download.tmp")
-    temporary.write_bytes(page.body)
-    temporary.replace(path)
+    store.save(key, page.body)
     links = extract_links(page.body, url)
-    print(f"    saved {path.name} ({page.status}, {page.backend}) -> {len(links)} links")
+    print(f"    saved {name} ({page.status}, {page.backend}) -> {len(links)} links")
     return links, False
 
 
-async def crawl_host(session: RecoveringSession, seed: str, root: Path,
+async def crawl_host(session: RecoveringSession, seed: str, store,
                      restart: bool = False, recover_failed: bool = False) -> tuple[int, bool]:
     host = canonical_host(host_of(seed))
     if not host:
         print(f"  skip (no hostname): {seed}")
         return 0, False
 
-    out_dir = root / host
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    state = None if restart else load_state(out_dir)
+    state = None if restart else store.load_state(host)
     if state is not None and recover_failed:
         names = dict(state.get("used_names", {}))
         missing = [
             url for url in state.get("seen", [])
             if url not in state.get("failed", {})
             and should_follow(url, host, seed)
-            and not page_file(url, out_dir, names).is_file()
+            and not store.exists(f"{host}/{page_name(url, names)}")
         ]
         if missing:
             missing_set = set(missing)
@@ -261,7 +214,7 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
     if state is not None and state.get("done"):
         print(f"  {host}: already done, skipping")
         return int(state.get("saved", 0)), True
-    if not restart and state is None and has_pages(out_dir):
+    if not restart and state is None and store.has_pages(host):
         print(f"  {host}: pages present but no state, rebuilding progress "
               f"from saved HTML")
 
@@ -314,7 +267,7 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
                 variants[parts.path] += 1
 
     def checkpoint(done: bool = False) -> None:
-        save_state(out_dir, {
+        progress = {
             "host": host,
             "seed": seed,
             "done": done,
@@ -328,7 +281,9 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
             "consecutive_failures": consecutive_failures,
             "cooldown_until": cooldown_until,
             "last_host_error": last_host_error,
-        })
+        }
+        progress["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        store.save_state(host, progress)
 
     checkpoint()
     pages_since_save = 0
@@ -350,8 +305,7 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
             key = url_key(url)
             queued.remove(key)
             try:
-                links, reused = await save_page(session, url, out_dir, used_names,
-                                        restart=restart)
+                links, reused = await save_page(session, url, host, used_names, store, restart=restart)
             except FetchFailed as exc:
                 # Keep URLs pending during host outages.
                 queue.append(url)
@@ -397,16 +351,14 @@ async def crawl_host(session: RecoveringSession, seed: str, root: Path,
     finally:
         checkpoint(done=finished)
 
-    print(f"  {host}: {saved} page(s), {len(failed)} failed, complete -> {out_dir}")
+    print(f"  {host}: {saved} page(s), {len(failed)} failed, complete")
     return saved, False
 
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--urls", default=str(HERE / "full_urls.json"),
-                        help="JSON file with the seed URLs")
-    parser.add_argument("--output", default=str(HERE.parent / "data"),
-                        help="root output folder (default: <repo>/data)")
+    parser.add_argument("--url", action="append", help="Crawl a seed URL instead of the discovered URLs")
+    parser.add_argument("--snapshot", help="PostgreSQL snapshot name")
     parser.add_argument("--sites", type=int, default=0,
                         help="only crawl the first N seeds (0 = all)")
     parser.add_argument("--restart", action="store_true",
@@ -417,19 +369,21 @@ async def main() -> None:
                              "state cannot distinguish timeouts from intentional skips")
     args = parser.parse_args()
 
-    seeds = json.loads(Path(args.urls).read_text())
-    if args.sites:
-        seeds = seeds[: args.sites]
-    root = Path(args.output).resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(HERE.parent))
+    from postgres.crawl_store import open_snapshot
 
-    with crawl_lock(root):
-        await run_crawl(seeds, root, args)
+    with open_snapshot(args.snapshot, writable=True) as store:
+        seeds = args.url or store.seeds()
+        if not seeds:
+            parser.error("No crawl seeds. Run find_subdomains.py or supply --url.")
+        if args.sites:
+            seeds = seeds[:args.sites]
+        await run_crawl(seeds, store, args)
 
 
-async def run_crawl(seeds, root, args):
+async def run_crawl(seeds, store, args):
     mode = "restart" if args.restart else "resume"
-    print(f"crawling {len(seeds)} seed(s) into {root} "
+    print(f"crawling {len(seeds)} seed(s) into PostgreSQL snapshot {store.name} "
           f"({mode} mode; {HOST_WORKERS} workers; "
           f"Lightpanda only)")
 
@@ -449,7 +403,7 @@ async def run_crawl(seeds, root, args):
             session = RecoveringSession()
             try:
                 count, was_skipped = await crawl_host(
-                    session, seed, root, restart=args.restart,
+                    session, seed, store, restart=args.restart,
                     recover_failed=args.recover_failed,
                 )
             except Exception as exc:
@@ -499,7 +453,7 @@ async def run_crawl(seeds, root, args):
     total = sum(count for count, _ in results)
     skipped = sum(count for _, count in results)
 
-    print(f"done: {total} page(s) accounted for under {root}; "
+    print(f"done: {total} page(s) accounted for in PostgreSQL snapshot {store.name}; "
           f"{skipped} host(s) skipped as already complete")
 
 
