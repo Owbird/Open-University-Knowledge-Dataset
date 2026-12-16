@@ -59,6 +59,14 @@ builder next to regenerate them.
 
 ## Run the Pipeline
 
+For a snapshot with discovered seeds, resume the crawl and run all subsequent stages in order:
+
+```bash
+PYTHON=crawler/venv/bin/python ./run_pipeline.sh crawl-2026-12
+```
+
+Each stage uses the same PostgreSQL snapshot. Intermediate exports are isolated by snapshot under `release/`; the next stage reads from PostgreSQL, not these files. The runner stops if any stage fails.
+
 ### 1. Discover university websites
 
 Configure the target institutions in `crawler/seed.csv`, then run:
