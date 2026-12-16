@@ -21,7 +21,7 @@ from url_identity import canonical_host, crawl_trap_reason, url_key
 
 HERE = Path(__file__).resolve().parent
 
-HOST_WORKERS = 100
+DEFAULT_HOST_WORKERS = 4
 HOST_FAILURE_LIMIT = 3
 HOST_COOLDOWN_SECONDS = 30 * 60
 QUERY_VARIANTS_PER_PATH = 20
@@ -189,6 +189,11 @@ async def save_page(session: RecoveringSession, url: str, host: str,
     return links, False
 
 
+class HostDeferred(Exception):
+    def __init__(self, ready_at: float):
+        self.ready_at = ready_at
+
+
 async def crawl_host(session: RecoveringSession, seed: str, store,
                      restart: bool = False, recover_failed: bool = False) -> tuple[int, bool]:
     host = canonical_host(host_of(seed))
@@ -296,8 +301,7 @@ async def crawl_host(session: RecoveringSession, seed: str, store,
                 if delay > 0:
                     print(f"  {host}: cooling down until {cooldown_until}; "
                           f"{len(queue)} URLs preserved", flush=True)
-                    await session.close()
-                    await asyncio.sleep(delay)
+                    raise HostDeferred(datetime.fromisoformat(cooldown_until).timestamp())
                 cooldown_until = None
                 consecutive_failures = 0
                 checkpoint()
@@ -355,12 +359,21 @@ async def crawl_host(session: RecoveringSession, seed: str, store,
     return saved, False
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", action="append", help="Crawl a seed URL instead of the discovered URLs")
     parser.add_argument("--snapshot", help="PostgreSQL snapshot name")
     parser.add_argument("--sites", type=int, default=0,
                         help="only crawl the first N seeds (0 = all)")
+    parser.add_argument("--workers", type=positive_int, default=DEFAULT_HOST_WORKERS,
+                        help="maximum number of concurrent host crawls (default: %(default)s)")
     parser.add_argument("--restart", action="store_true",
                         help="ignore saved state and existing pages, re-crawling "
                              "every host from its seed and fetching fresh copies")
@@ -383,10 +396,6 @@ async def main() -> None:
 
 async def run_crawl(seeds, store, args):
     mode = "restart" if args.restart else "resume"
-    print(f"crawling {len(seeds)} seed(s) into PostgreSQL snapshot {store.name} "
-          f"({mode} mode; {HOST_WORKERS} workers; "
-          f"Lightpanda only)")
-
     pending = asyncio.Queue()
     scheduled_hosts = set()
     for index, seed in enumerate(seeds, start=1):
@@ -395,17 +404,37 @@ async def run_crawl(seeds, store, args):
             scheduled_hosts.add(host)
             pending.put_nowait((index, seed))
 
+    worker_count = min(args.workers, pending.qsize())
+    print(f"crawling {len(seeds)} seed(s) into PostgreSQL snapshot {store.name} "
+          f"({mode} mode; {worker_count} workers; Lightpanda only)")
+
+    deferred = []
+    resumed = set()
+    import heapq
+
     async def worker() -> tuple[int, int]:
         total = skipped = 0
-        while not pending.empty():
-            index, seed = pending.get_nowait()
+        while True:
+            if deferred and deferred[0][0] <= time.time():
+                _, index, seed = heapq.heappop(deferred)
+            elif not pending.empty():
+                index, seed = pending.get_nowait()
+            elif deferred:
+                await asyncio.sleep(max(0, deferred[0][0] - time.time()))
+                continue
+            else:
+                break
             print(f"[{index}/{len(seeds)}] {seed}")
             session = RecoveringSession()
             try:
                 count, was_skipped = await crawl_host(
-                    session, seed, store, restart=args.restart,
+                    session, seed, store, restart=args.restart and index not in resumed,
                     recover_failed=args.recover_failed,
                 )
+            except HostDeferred as exc:
+                resumed.add(index)
+                heapq.heappush(deferred, (exc.ready_at, index, seed))
+                continue
             except Exception as exc:
                 print(f"  failed ({type(exc).__name__}: {exc})")
                 continue
@@ -415,7 +444,7 @@ async def run_crawl(seeds, store, args):
             skipped += was_skipped
         return total, skipped
 
-    tasks = [asyncio.create_task(worker()) for _ in range(min(HOST_WORKERS, pending.qsize()))]
+    tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
     stopping_at = None
 
     def request_stop(signum, frame):
