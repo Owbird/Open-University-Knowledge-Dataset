@@ -1,0 +1,9 @@
+**
+!crawler/crawl.py
+!crawler/browser_backends.py
+!crawler/url_identity.py
+!crawler/seed.csv
+!crawler/requirements.txt
+!postgres/requirements.txt
+!postgres/crawl_store.py
+!postgres/schema.sql
