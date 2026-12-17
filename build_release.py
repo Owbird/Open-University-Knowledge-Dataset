@@ -2,6 +2,7 @@
 """Export a PostgreSQL corpus to Parquet and a small CSV preview."""
 import argparse
 import csv
+import hashlib
 import json
 import sys
 import tempfile
@@ -33,12 +34,35 @@ def positive_int(value):
     return number
 
 
-def release_readme(count, sample_count, columns):
+def release_readme(count, sample_count, columns, snapshot=None, version=None, doi=None):
     fields = '\n'.join(f'| `{field.name}` | `{field.type}` |' for field in columns)
-    return f'''# Open University Knowledge Dataset
+    metadata = f'| Documents | {count:,} |\n| Author | Obed Druye Acheampong Forkuo |\n| ORCID | 0009-0009-6741-7752 |'
+    if snapshot:
+        metadata += f'\n| Snapshot | {snapshot} |'
+    if version:
+        metadata += f'\n| Version | {version} |'
+    if doi:
+        metadata += f'\n| DOI (verify publication status) | {doi} |'
+    citation = f'Forkuo, Obed Druye Acheampong. Open University Knowledge Dataset (OUKD).'
+    if snapshot:
+        citation += f' Snapshot: {snapshot}.'
+    if version:
+        citation += f' Version {version}.'
+    if doi:
+        citation += f' https://doi.org/{doi}'
+    return f'''# Open University Knowledge Dataset (OUKD)
 
 Public web content collected from Ghanaian university websites, extracted from
 HTML and deduplicated by whitespace-normalized text.
+
+The dataset can be used independently of the associated research paper for
+information retrieval, NLP, RAG and higher education web research.
+
+## Dataset information
+
+| Attribute | Value |
+| --- | --- |
+{metadata}
 
 ## Files
 
@@ -47,6 +71,7 @@ HTML and deduplicated by whitespace-normalized text.
 | `corpus.parquet` | {count:,} documents, compressed with Zstandard |
 | `sample.csv` | First {sample_count} documents, with full text and the same columns |
 | `README.md` | Release format and usage |
+| `SHA256SUMS` | File integrity checksums |
 
 ## Schema
 
@@ -75,7 +100,7 @@ input corpus; the CSV is a deterministic preview, not a representative sample.
 ## Load the data
 
 ```bash
-python -m pip install pyarrow
+python -m pip install pandas pyarrow
 ```
 
 ```python
@@ -88,6 +113,34 @@ print(df.head())
 
 Read `sample.csv` with a CSV parser: full text may contain embedded newlines.
 
+## Integrity verification
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+## Associated paper
+
+*OUKD: A Reproducible Framework and Web Corpus for Higher Education.*
+The paper describes the methodology and evaluation; it is not required to use
+the dataset.
+
+## Source code
+
+https://github.com/Owbird/Open-University-Knowledge-Dataset
+
+## Licence and third-party rights
+
+Release licensing is pending final review. Original dataset documentation,
+structure and metadata are distinct from extracted third-party website content.
+Public accessibility does not imply permission to redistribute or reuse that
+content. Third-party copyright and applicable usage conditions remain in effect.
+Users should review source rights and applicable privacy obligations before reuse.
+
+## Citation
+
+{citation}
+
 ## Limitations
 
 Extraction does not execute JavaScript or external CSS. Some pages may contain
@@ -95,7 +148,7 @@ navigation, incomplete content, or extraction errors. Source websites may change
 '''
 
 
-def build_release(documents, output_dir, sample_rows=5, batch_size=1000):
+def build_release(documents, output_dir, sample_rows=5, batch_size=1000, snapshot=None, version=None, doi=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -129,8 +182,14 @@ def build_release(documents, output_dir, sample_rows=5, batch_size=1000):
                 writer.write_table(pa.Table.from_pylist(batch, schema=schema))
                 batch = list(islice(rows, batch_size))
         (staging / 'README.md').write_text(
-            release_readme(count, min(count, sample_rows), schema), encoding='utf-8')
-        for name in ('corpus.parquet', 'sample.csv', 'README.md'):
+            release_readme(count, min(count, sample_rows), schema, snapshot, version, doi), encoding='utf-8')
+        names = ('corpus.parquet', 'sample.csv', 'README.md')
+        with (staging / 'SHA256SUMS').open('w', encoding='utf-8') as checksums:
+            for name in names:
+                with (staging / name).open('rb') as source:
+                    digest = hashlib.file_digest(source, 'sha256').hexdigest()
+                checksums.write(f'{digest}  {name}\n')
+        for name in (*names, 'SHA256SUMS'):
             (staging / name).replace(output_dir / name)
     return count
 
@@ -140,6 +199,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--snapshot', help='PostgreSQL snapshot name')
     parser.add_argument('--output-dir', type=Path, default=root / 'release')
+    parser.add_argument('--version', help='Release version')
+    parser.add_argument('--doi', help='Release-specific DOI')
     parser.add_argument('--sample-rows', type=positive_int, default=5)
     parser.add_argument('--batch-size', type=positive_int, default=1000)
     args = parser.parse_args()
@@ -147,7 +208,7 @@ def main():
         from postgres.crawl_store import open_snapshot
 
         with open_snapshot(args.snapshot) as store, store.document_rows() as documents:
-            count = build_release(documents, args.output_dir, args.sample_rows, args.batch_size)
+            count = build_release(documents, args.output_dir, args.sample_rows, args.batch_size, args.snapshot, args.version, args.doi)
     except ImportError:
         parser.exit(1, 'Install release dependencies: python -m pip install -r requirements.txt\n')
     except (OSError, ValueError) as error:
