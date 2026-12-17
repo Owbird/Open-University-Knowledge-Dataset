@@ -1,4 +1,7 @@
 FROM python:3.14-slim
+LABEL datahub.collector="true" \
+      datahub.project="oukd" \
+      datahub.role="crawler"
 WORKDIR /app
 COPY postgres/requirements.txt postgres/
 COPY crawler/requirements.txt crawler/
