@@ -27,15 +27,16 @@ The pipeline consists of three main stages:
 
 ## Setup
 
-**Requirements:** Python 3.12, PostgreSQL 18, and Git.
+**Requirements:** Python 3.14 (used by the crawler deployment), PostgreSQL 18, Git, and the PostgreSQL command-line client.
 
 From the repository root:
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-python -m pip install -r crawler/requirements.txt -r requirements.txt
-python -m pip install beautifulsoup4
+python -m pip install -r crawler/requirements.txt -r indexer/requirements.txt -r requirements.txt
+cp .env.example .env
+# Edit .env with your own database connection details.
 ```
 
 The Lightpanda package provides the browser binary, so a separate Chromium installation is not required.
@@ -44,8 +45,14 @@ The Lightpanda package provides the browser binary, so a separate Chromium insta
 
 Set `DATABASE_URL` in the environment or repository `.env`. The crawler
 requirements include the PostgreSQL dependencies. To initialise the schema
-and import an existing crawl, follow the
-[import instructions](postgres/README.md).
+for a fresh installation, create an empty PostgreSQL database and run the schema once:
+
+```bash
+# Set DATABASE_URL to the same connection string as in .env.
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f postgres/schema.sql
+```
+
+For existing crawl archives, follow the [import instructions](postgres/README.md) instead.
 
 The pipeline selects the database's snapshot automatically when there is
 exactly one. Use `--snapshot NAME` to select among several snapshots or to
@@ -62,7 +69,7 @@ builder next to regenerate them.
 For a snapshot with discovered seeds, resume the crawl and run all subsequent stages in order:
 
 ```bash
-PYTHON=crawler/venv/bin/python ./run_pipeline.sh crawl-2026-12
+PYTHON=venv/bin/python ./run_pipeline.sh crawl-2026-12
 ```
 
 Each stage uses the same PostgreSQL snapshot. Intermediate exports are isolated by snapshot under `release/`; the next stage reads from PostgreSQL, not these files. The runner stops if any stage fails.
@@ -72,7 +79,7 @@ Each stage uses the same PostgreSQL snapshot. Intermediate exports are isolated 
 Configure the target institutions in `crawler/seed.csv`, then run:
 
 ```bash
-python crawler/find_subdomains.py
+python crawler/find_subdomains.py --snapshot crawl-2026-12
 ```
 
 Discovered URLs and discovery progress are saved in the PostgreSQL snapshot.
@@ -80,7 +87,7 @@ Discovered URLs and discovery progress are saved in the PostgreSQL snapshot.
 ### 2. Crawl web pages
 
 ```bash
-python crawler/crawl.py
+python crawler/crawl.py --snapshot crawl-2026-12
 ```
 
 HTML response bytes and crawl checkpoints are stored in PostgreSQL.
@@ -105,7 +112,7 @@ Crawler concurrency and request settings can be adjusted in `crawler/crawl.py`.
 ### 3. Build the inventory
 
 ```bash
-python indexer/build_catalogue.py
+python indexer/build_catalogue.py --snapshot crawl-2026-12
 ```
 
 Generates `indexer/inventory.csv`, containing file metadata, institution mappings, URL information, and content hashes.
@@ -113,7 +120,7 @@ Generates `indexer/inventory.csv`, containing file metadata, institution mapping
 ### 4. Generate the corpus
 
 ```bash
-python indexer/build_corpus.py
+python indexer/build_corpus.py --snapshot crawl-2026-12
 ```
 
 Extracts textual content from downloaded HTML, preserves table information, deduplicates whitespace-normalized text, and generates the structured corpus.
@@ -128,7 +135,7 @@ Extracts textual content from downloaded HTML, preserves table information, dedu
 ### 5. Build the public release
 
 ```bash
-python build_release.py
+python build_release.py --snapshot crawl-2026-12
 ```
 
 This command reads the PostgreSQL corpus and generates the release files
@@ -136,43 +143,32 @@ under `release/`. Check crawl progress with `python crawler/monitor.py --once`.
 
 ## Data Access and Usage
 
-The public dataset is distributed in **Apache Parquet format** with ZSTD compression. It contains **149,457 documents** and **17 fields**, organized as follows:
+The published OUKD dataset is available on Zenodo:
 
-- **Content:** `title`, `text`, `tables`
-- **Provenance:** `institution`, `institution_domain`, `domain`, `source_url`, `sources`
-- **Metadata:** `document_id`, `url_status`, `encoding`, `content_selection`
-- **Quality:** `word_count`, `character_count`
-- **Deduplication:** `html_sha256`, `text_sha256`, `duplicate_text_of`
-
-Each record represents an extracted university web document, retaining its textual content, source information, and associated metadata.
-
-The release includes:
+- **Version 1.0.0:** [10.5281/zenodo.25306722](https://doi.org/10.5281/zenodo.25306722)
+- **All versions:** [10.5281/zenodo.25306721](https://doi.org/10.5281/zenodo.25306721)
 
 | File | Description |
 | --- | --- |
-| `corpus.parquet` | Full dataset containing 149,457 documents |
-| `sample.csv` | Five sample records for quick inspection |
+| `corpus.parquet` | Full corpus in Apache Parquet format with Zstandard compression |
+| `sample.csv` | Small deterministic preview |
+| `README.md` | Release-specific metadata, schema, and usage instructions |
+| `SHA256SUMS` | File integrity checksums |
 
-The corpus builder generates `indexer/corpus.jsonl` as an export. The public release is generated from PostgreSQL in Parquet format.
+The release README is the authoritative schema for its version. The current
+release builder omits internal paths and extraction diagnostics
+(`local_path`, `flags`, `url_status`, and `content_selection`).
+The `tables` and `sources` columns contain JSON-encoded strings.
 
-## Data Access and Usage
+Download the files from Zenodo, then verify them and load the corpus:
 
-The Open University Knowledge Dataset (OUKD) is distributed through **Kaggle** for research, analysis, and information retrieval experiments.
-
-**Dataset:** [Download OUKD on Kaggle](#)
-
-### Available Files
-
-| File | Description |
-| --- | --- |
-| `corpus.parquet` | Complete corpus of 149,457 documents, compressed with ZSTD |
-| `sample.csv` | Five sample records for quick inspection |
-
-The dataset can be loaded using Python and Pandas:
+```bash
+sha256sum -c SHA256SUMS
+python -m pip install pandas pyarrow
+```
 
 ```python
 import pandas as pd
-
 df = pd.read_parquet("corpus.parquet")
 print(df.shape)
 print(df.head())
@@ -181,6 +177,8 @@ print(df.head())
 ## RAG Demo
 
 The repository includes an exploratory notebook at [`rag/rag.ipynb`](rag/rag.ipynb), demonstrating how the corpus can support natural-language question answering.
+
+The notebook is an exploratory example from the earlier JSONL/Kaggle workflow; it requires adapting its input and output paths to run with the published Parquet release locally.
 
 The demonstration uses:
 
@@ -211,6 +209,24 @@ The demonstration uses:
 - Exact-text deduplication does not eliminate all near-duplicates.
 - Some source URLs or institution mappings may require review.
 - Collected information may become outdated as university websites change.
+
+## Citation
+
+If you use the dataset, cite:
+
+Forkuo, O. D. A. (2026). *Open University Knowledge Dataset (OUKD)* (Version 1.0.0) [Data set]. Zenodo. https://doi.org/10.5281/zenodo.25306722
+
+See [CITATION.cff](CITATION.cff) for machine-readable citation metadata.
+For other dataset releases, cite their version-specific DOI.
+
+## License
+
+The source code in this repository is licensed under the [MIT License](LICENSE).
+The published dataset version 1.0.0 is listed on Zenodo under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+These licenses are distinct. Extracted third-party website content may remain
+subject to copyright, privacy obligations, or other applicable restrictions;
+public accessibility does not waive those rights.
 
 ## Contributing
 

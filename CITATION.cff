@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below. Cite the preferred dataset reference when using the published corpus."
+type: software
+title: "Open University Knowledge Dataset (OUKD)"
+authors:
+  - family-names: Forkuo
+    given-names: Obed Druye Acheampong
+    orcid: "https://orcid.org/0009-0009-6741-7752"
+repository-code: "https://github.com/Owbird/Open-University-Knowledge-Dataset"
+license: MIT
+preferred-citation:
+  type: data
+  title: "Open University Knowledge Dataset (OUKD)"
+  authors:
+    - family-names: Forkuo
+      given-names: Obed Druye Acheampong
+      orcid: "https://orcid.org/0009-0009-6741-7752"
+  version: "1.0.0"
+  year: 2026
+  date-released: 2026-12-16
+  doi: "10.5281/zenodo.25306722"
+  publisher:
+    name: Zenodo
+  url: "https://doi.org/10.5281/zenodo.25306722"
