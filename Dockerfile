@@ -1,5 +1,6 @@
 FROM python:3.14-slim
-LABEL datahub.collector="true" \
+LABEL org.opencontainers.image.source="https://github.com/Owbird/Open-University-Knowledge-Dataset" \
+      datahub.collector="true" \
       datahub.project="oukd" \
       datahub.role="crawler"
 WORKDIR /app
