@@ -12,7 +12,7 @@ archive="${2:-dist/oukd-crawler.tar.zst}"
 
 command -v docker >/dev/null
 if [[ "$mode" == "--push-only" ]]; then
-  exec docker buildx build --push -t "$registry_image" .
+  exec docker buildx build --output "type=registry,name=$registry_image,store=false" .
 fi
 
 command -v zstd >/dev/null
